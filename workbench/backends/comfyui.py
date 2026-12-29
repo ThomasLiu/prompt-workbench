@@ -27,9 +27,16 @@ def render_workflow(
     positive: str,
     negative: str,
     secrets: Any = None,
+    secret_source: str = "file",
 ) -> dict[str, Any]:
     """深拷贝 workflow 模板并按 node_map 替换占位符（{{positive}} / {{param.X}} / {{secret:NAME}}）。"""
-    ctx = {"positive": positive, "negative": negative, "params": params, "secrets": secrets}
+    ctx = {
+        "positive": positive,
+        "negative": negative,
+        "params": params,
+        "secrets": secrets,
+        "secret_source": secret_source or "file",
+    }
     wf = copy.deepcopy(workflow_template or {})
     for node_id, mapping in (node_map or {}).items():
         if not isinstance(mapping, dict):
@@ -169,6 +176,7 @@ class ComfyUIAdapter:
             positive=positive,
             negative=negative,
             secrets=secrets,
+            secret_source=str(model_cfg.get("secret_source") or "file"),
         )
         prompt_id = self.submit(wf)
         images = self.poll(prompt_id, timeout_s=timeout_s or 120.0, interval_s=interval_s)
@@ -217,6 +225,7 @@ class FakeComfyUIAdapter:
             positive=positive,
             negative=negative,
             secrets=kwargs.get("secrets"),
+            secret_source=str(model_cfg.get("secret_source") or "file"),
         )
         pid = self.submit(wf)
         imgs = self.poll(pid)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import socket
 import sys
 import time
@@ -242,7 +243,8 @@ def mock_http():
 @pytest.fixture
 def wb(tmp_path, monkeypatch, fake_dir) -> WBEnv:
     home = tmp_path / "wbhome"
-    home.mkdir(parents=True, exist_ok=True)
+    home.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(home, 0o700)
     monkeypatch.setenv("WB_HOME", str(home))
     monkeypatch.setenv("WB_DISABLE_KEYCHAIN", "1")
     for k in _CLEAR_ENV:

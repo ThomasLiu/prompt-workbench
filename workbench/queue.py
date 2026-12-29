@@ -403,6 +403,7 @@ class GenerationQueue:
             "params_schema": snapshot.get("params_schema") or {},
             "default_params": snapshot.get("default_params") or {},
             "backend_config": snapshot.get("backend_config") or {},
+            "secret_source": snapshot.get("secret_source") or "file",
         }
         raw_rt = params.get("raw_passthrough") if isinstance(params.get("raw_passthrough"), dict) else None
         # 每张一次调用（fan-out），请求体里的 n 固定为 1

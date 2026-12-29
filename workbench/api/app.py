@@ -72,6 +72,9 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        from ..secrets import validate_secret_store
+
+        validate_secret_store(settings)
         migrate(settings)
         from ..services.generations import recover_running_generations
         from ..services.img2prompt import recover_running_runs

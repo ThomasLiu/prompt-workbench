@@ -149,6 +149,7 @@ def system_info(request: Request) -> dict[str, Any]:
                 "is_default": m["is_default"],
                 "capability_tags": m.get("capability_tags") or [],
                 "secret_name": m.get("secret_name"),
+                "secret_source": m.get("secret_source"),
                 "secret_configured": m.get("secret_configured"),
                 "masked_tail": m.get("masked_tail"),
                 "last_test": m.get("last_test"),

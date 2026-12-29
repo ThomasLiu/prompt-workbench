@@ -453,6 +453,7 @@ def submit_generation(
         "params_schema": model["params_schema"],
         "default_params": model["default_params"],
         "backend_config": model["backend_config"],
+        "secret_source": model.get("secret_source") or "file",
     }
     if body.get("approval_id"):
         snapshot["_approval_id"] = str(body["approval_id"])

@@ -11,7 +11,7 @@ from typing import Any
 import httpx
 
 from ..config import Settings
-from ..secrets import SecretBackend
+from ..secrets import SecretBackend, secret_get
 from ..services.models import model_display, model_secret_names_from
 from ..util import redact
 from .base import LLMError, LLMResult
@@ -60,7 +60,8 @@ class AnthropicProxyAdapter:
         if not base_url:
             raise LLMError("not_configured", "模型『%s』未配置 base_url" % display)
         _names, primary = model_secret_names_from(self.model) if self.model else ([], None)
-        token = self.secrets.get(primary) if primary else None
+        source = str(self.model.get("secret_source") or "file") if self.model else "file"
+        token = secret_get(self.secrets, primary, source) if primary else None
         if not token:
             raise LLMError(
                 "not_configured",

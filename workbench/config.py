@@ -1,7 +1,8 @@
 """配置、路径、密钥读取与日志。
 
 - WB_HOME 默认 ~/.config/prompt-workbench（目录 0700，文件 0600），可用环境变量 WB_HOME 覆盖（测试用临时目录）。
-- 密钥存取统一经 workbench.secrets.SecretBackend（默认 FileSecretBackend：secrets.env 0600 / Keychain / 仅 WB_ALLOW_ENV_KEYS=1 的 env 回退）。
+- 密钥存取统一经 workbench.secrets.SecretBackend（默认 LocalSecretFileBackend：本机只读密钥文件 secrets.env 0600；
+  钥匙串仅在模型逐条 secret_source=keychain 时使用；环境变量默认不读，仅 WB_ALLOW_ENV_KEYS=1 显式回退）。
 - 模型（含对话改写、反推提示词）一律来自工作台自己的 model_configs + 能力指派；不再读取 config.json 的 llm/vlm 通道。
 """
 
@@ -17,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from . import APP_VERSION
-from .secrets import FileSecretBackend, KNOWN_KEYCHAIN_SERVICES, SecretBackend, SecretStatus
+from .secrets import KNOWN_KEYCHAIN_SERVICES, LocalSecretFileBackend, SecretBackend, SecretStatus, validate_secret_store
 from .util import redact
 
 __all__ = [
@@ -164,7 +165,17 @@ class Settings:
             return 4
 
     def ensure_dirs(self) -> None:
-        for d in (self.home, self.uploads_dir, self.outputs_dir, self.tmp_dir, self.logs_dir):
+        # 密钥目录（WB_HOME）：不存在时以 0700 新建；已存在则不改权限，由启动校验拒绝不符合 0700 的目录
+        if not self.home.exists() and not self.home.is_symlink():
+            self.home.mkdir(parents=True, mode=0o700, exist_ok=True)
+            try:
+                os.chmod(str(self.home), 0o700)
+            except OSError:
+                pass
+        if not self.home.is_dir() or self.home.is_symlink():
+            # 由 validate_secret_store() 给出明确拒绝原因，避免在坏路径下继续建子目录
+            return
+        for d in (self.uploads_dir, self.outputs_dir, self.tmp_dir, self.logs_dir):
             d.mkdir(parents=True, exist_ok=True)
             try:
                 os.chmod(str(d), 0o700)
@@ -176,10 +187,13 @@ class Settings:
         except OSError:
             pass
 
+    def validate_secrets(self) -> None:
+        validate_secret_store(self)
+
     @property
     def secrets(self) -> SecretBackend:
         if self._secrets is None:
-            self._secrets = FileSecretBackend(self)
+            self._secrets = LocalSecretFileBackend(self)
         return self._secrets
 
     # ---- 日志 ----

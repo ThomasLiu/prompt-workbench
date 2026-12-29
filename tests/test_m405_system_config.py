@@ -846,7 +846,7 @@ def test_migration_002_preserves_existing_data_and_foreign_keys(tmp_path, monkey
     monkeypatch.setenv("WB_HOME", str(home))
     monkeypatch.setenv("WB_DISABLE_KEYCHAIN", "1")
     settings = Settings.load(overrides={"disable_keychain": True})
-    assert migrate(settings) == [2]
+    assert migrate(settings) == [2, 3]
     assert migrate(settings) == []
     conn = connect(settings)
     try:
