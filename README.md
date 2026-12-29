@@ -33,29 +33,33 @@ uv pip install --python .venv/bin/python -r requirements.txt
 
 ```sh
 .venv/bin/python -m workbench serve [--host 127.0.0.1] [--port 8765] [--token ...]
-.venv/bin/python -m workbench migrate                 # 执行迁移（幂等，只前进；002 增加能力指派表与模型种类）
+.venv/bin/python -m workbench migrate                 # 执行迁移（幂等，只前进；002 能力指派/模型种类；003 模型表 secret_name/secret_source）
 .venv/bin/python -m workbench gc [--dry-run] [--apply] [--days N]   # 上传清理（默认只预览；--apply 才删）
 .venv/bin/python -m workbench export [--out dump.json]             # 导出数据库 JSON 备份（0600，导出不含任何密钥值）
 ```
 
 ## 2. 配置、模型与密钥
 
-- **WB_HOME**（默认 `~/.config/prompt-workbench`，可用环境变量 `WB_HOME` 覆盖）：`workbench.sqlite3`、`uploads/`、`outputs/YYYY/MM/<gen_id>/`、`tmp/`、`logs/workbench.log`（轮转 5MB×3，0600）、`secrets.env`（0600）、`secret-meta.json`（0600，仅脱敏尾号等元数据）、`config.json`。目录 0700、文件 0600。
+- **WB_HOME**（默认 `~/.config/prompt-workbench`，可用环境变量 `WB_HOME` 覆盖）：`workbench.sqlite3`、`uploads/`、`outputs/YYYY/MM/<gen_id>/`、`tmp/`、`logs/workbench.log`（轮转 5MB×3，0600）、`secrets.env`（0600，默认本机只读密钥文件）、`secret-meta.json`（0600，仅脱敏尾号等元数据）、`config.json`。目录 0700、文件 0600；密钥目录/文件权限不符、符号链接、属主不符或不可读时拒绝启动（运行期拒绝覆盖）。
 - **`$WB_HOME/config.json`**（可选，深合并默认值），常用键：
   - `context_turns`（默认 10，对话改写上下文轮数，也可在模型 `backend_config.context_turns` 覆盖）
   - `max_n_per_generation`（默认 4）
   - `paid_status_ttl_s`（默认 10）、`throttle_min_interval_s`（默认 10）、`requeue_delay_s`（默认 15）、`queue_max_rate_retries`（默认 20）、`imagegen_timeout_s`（默认 690）
   - `imagegen_path`（默认 `scripts/paid/imagegen.py`，仅 `paid_imagegen` 可选后端使用）、`paid_guard_path`（仅可选后端诊断/紧急停用使用）
-  - `upload_max_bytes`（默认 10MB）、`gc_min_age_days`（默认 30）、`llm_system_prompt`（对话改写自定义系统提示词）、`disable_keychain`
+  - `upload_max_bytes`（默认 10MB）、`gc_min_age_days`（默认 30）、`llm_system_prompt`（对话改写自定义系统提示词）、`disable_keychain`（禁用系统钥匙串；逐条密钥来源另由模型的 `secret_source` 选择）
   - 旧键 `llm`、`vlm`、`aux_daily_cap_cny` **已移除/不再读取**：对话改写、反推和限额全部改用工作台自己的模型配置与账本。
 
 ### 2.1 密钥（只进不出、接口可替换）
 
-- **写入方式**：系统配置 → 模型管理 → 模型卡片「填写密钥 / 更换密钥 / 清除密钥」；或接口 `PUT /api/models/{key}/secret`（body `{"value": "..."}`，可选 `secret_name`）/ `DELETE /api/models/{key}/secret`。
+- **写入方式**：系统配置 → 模型管理 → 模型卡片「填写密钥 / 更换密钥 / 清除密钥」；或接口 `PUT /api/models/{key}/secret`（body `{"value": "..."}`，可选 `secret_name`）/ `DELETE /api/models/{key}/secret`（按该模型 `secret_source` 写入/清除对应位置）。
+- **逐条来源**：创建/更新模型可设 `secret_source`（`file` 默认 / `keychain` / `paid_imagegen` 专用 `external`）与顶层 `secret_name`；系统配置 → 模型管理编辑弹窗逐条可选「本机只读密钥文件（默认）/ 系统钥匙串」。切换来源后需重新填写密钥（不自动搬运旧值）。
 - **secret 名**：文本模型默认派生为 `MODEL_<KEY>_API_KEY`（`key` 转大写、非字母数字转下划线）；`backend_config.secret_name` 可显式指定；`http_json`/`comfyui` 直接使用模板里的 `{{secret:NAME}}` 名称。
 - **不回显**：密钥接口只返回 `configured`（布尔）与 `masked_tail`；模型对象对应字段为 `secret_configured` 与 `masked_tail`（≥12 位显示末 4 位，8–11 位显示末 2 位，4–7 位不显示尾号；尾号另行保存，不从前端可读处推导）；日志、审计（`detail_json` 只记 `model_key`/`secret_name`）、导出（export）、界面都不出现明文或尾号之外的片段。保存时校验空值/空白/过短/超长（>512）/控制字符/引号等非法字符。
-- **存储**：`workbench/secrets.py` 定义可替换的 `SecretBackend` 接口（`get/set/delete/status/all_values`），业务代码只调接口。默认实现 `FileSecretBackend`：值写入 `$WB_HOME/secrets.env`（0600、属主校验、非符号链接、原子写），尾号等元数据单独存 `$WB_HOME/secret-meta.json`（0600）；读取顺序 secrets.env → macOS Keychain（`prompt-workbench-<name>`）→ 进程环境变量（仅 `WB_ALLOW_ENV_KEYS=1`）。若 `secrets.env` 已存在但不可信（符号链接/属主不符/权限含 group/other 位/无法读取），保存任一密钥会拒绝覆盖并返回 409 `secret_store_untrusted`（中文提示修复权限为 0600 与属主），不会丢失既有密钥。测试可用 `InMemorySecretBackend` 注入。
-- **待后续调研结论再定的部分**：密钥最终存放位置（.env 文件 / 钥匙串 / 单独表）、是否加密、脱敏字段与密钥元数据表的最终表结构；当前实现已收拢在 `SecretBackend` 接口与独立的 `secret-meta.json`，后续替换后端/表结构不影响业务代码（`model_configs` 不存任何密钥值）。
+- **存储（默认＝本机只读密钥文件）**：`workbench/secrets.py` 定义可替换的 `SecretBackend` 接口（`get/set/delete/status/all_values`，均带可选 `source`；旧式仅 `name` 的后端仍兼容），业务代码只调接口。默认实现 `LocalSecretFileBackend`（旧名 `FileSecretBackend` 为兼容别名）：
+  - 值写入 `$WB_HOME/secrets.env`：密钥目录 `$WB_HOME` 必须 0700、文件必须 0600、属主为当前用户、非符号链接、可读；新建目录用 0700 并复核（不受 umask 削弱）；原子写为同目录临时文件（O_EXCL、0600、fsync）→ chmod 0600 → `os.replace`，失败清理临时文件、旧文件保持不动。尾号等元数据单独存 `$WB_HOME/secret-meta.json`（0600，仅尾号/时间/来源，不含密钥值），模型配置与 DB 永不存密钥值。
+  - **默认只读文件**：`secret_source=file`（默认）时只查 `secrets.env`，不再静默混读钥匙串或环境变量。**钥匙串逐条可选**：模型可设 `secret_source=keychain`，此时该条密钥才读写 macOS 系统钥匙串（`prompt-workbench-<name>` 服务名；`disable_keychain`/`WB_DISABLE_KEYCHAIN=1` 或非 macOS 时保存/状态/列表/连通测试返回 409 `secret_keychain_unavailable` 清晰错误、不崩）。写入经 Security.framework（ctypes）直接调用，明文不进子进程 argv；读取/删除用 `security` 命令且不含密钥参数。**环境变量默认不读**：仅显式设置 `WB_ALLOW_ENV_KEYS=1` 时才在未命中时回退进程环境变量。日志脱敏 `all_values()` 在无 keychain 引用（meta/cache 无 source=keychain）时零子进程，有引用时缓存优先、不重复扫描已知服务。旧式自定义 `SecretBackend` 未实现 `source` 参数时，keychain 请求会按旧接口调用（兼容预期，不具备钥匙串能力）。
+  - **不可信拒绝**：目录/文件/元数据权限不符（含 group/other 位）、符号链接、属主不符、不可读 → 启动期校验拒绝启动并给出明确错误；运行期保存/删除/状态/列表/连通测试返回 409 `secret_store_untrusted`（中文提示修复 0700/0600 与属主），删除在校验通过前不动真值、原文件与权限保持不变。
+  - 模型配置表 `model_configs` 只落引用名与来源（`secret_name` + `secret_source`，枚举 `file`/`keychain`/`external`；`external` 仅用于 `paid_imagegen`，其凭据由外部脚本自管）。测试可用 `InMemorySecretBackend` 注入。
 - **`paid_imagegen` 可选后端**：其凭据由外部脚本自行管理，不使用工作台密钥（对其调用密钥接口返回 422 `secret_not_supported`）。
 - 不再读取 `config.json` 的 `llm`/`vlm`、`ANTHROPIC_AUTH_TOKEN`、百炼 `DASHSCOPE_API_KEY` 作为固定通道；任何模型都可以使用工作台密钥里的任意名称（例如给 `openai_compat` 模型设 `secret_name: "DASHSCOPE_API_KEY"` 即可复用旧密钥文件里的值）。
 
@@ -116,7 +120,7 @@ uv pip install --python .venv/bin/python -r requirements.txt
 - `--host 0.0.0.0 --token <T>` 或绑定非回环地址时，Host 校验改为放行任意 Host（由 token 作为访问闸门，便于用局域网 IP 访问）；回环绑定仍严格校验。需要在回环绑定下额外允许某 Host 名时，在 `$WB_HOME/config.json` 配 `"extra_allowed_hosts": ["myhost.local:8765"]`。
 - 所有响应带 `Content-Security-Policy: default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'`、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`。
 - 文件读回只走 DB 的 `rel_path` + `realpath` 必须在 WB_HOME 内（拒绝 `..`/绝对路径/符号链接逃逸）；上传/产物文件名由 sha256 生成，不使用客户端文件名作路径；拒绝 SVG。
-- 密钥：写入走 `SecretBackend` 接口；`secrets.env` / `secret-meta.json` 0600、属主校验、非符号链接、原子写，文件不可信时拒绝覆盖（409 `secret_store_untrusted`）；密钥接口只返回 `configured` + `masked_tail`（模型对象为 `secret_configured` + `masked_tail`，≥12 位末 4 位 / 8–11 位末 2 位 / 更短不显示）；日志统一脱敏（secret 原值、`Bearer …`、`sk-…`、`key=/token=/password=`、URL query、长随机串）并截断；审计 `detail_json` 只放 id/金额/名称/配置键（密钥事件只记 `model_key` + `secret_name`）。
+- 密钥：写入走 `SecretBackend` 接口；默认本机只读密钥文件（目录 0700 / `secrets.env` 与 `secret-meta.json` 0600、属主校验、非符号链接、原子写）；钥匙串逐条可选（`secret_source=keychain`，写入经 Security.framework 不经 argv）；环境变量默认不读（仅 `WB_ALLOW_ENV_KEYS=1` 显式回退）；权限/属主/符号链接不符时拒绝启动，运行期保存/删除/状态返回 409 `secret_store_untrusted`，钥匙串不可用返回 409 `secret_keychain_unavailable`；密钥接口只返回 `configured` + `masked_tail`（模型对象为 `secret_configured` + `masked_tail` + `secret_source`，≥12 位末 4 位 / 8–11 位末 2 位 / 更短不显示）；日志统一脱敏（secret 原值、`Bearer …`、`sk-…`、`key=/token=/password=`、URL query、长随机串）并截断，默认 file 模式脱敏零子进程；审计 `detail_json` 只放 id/金额/名称/配置键（密钥事件只记 `model_key` + `secret_name`）；导出只含引用名与来源、不含任何密钥值。
 - 日志只写方法/路径/状态码/耗时/队列元数据（call_id/退出码）；**不写 prompt 正文、negative、消息原文、图片 base64、密钥/Authorization**。
 - 上传校验：仅 `image/png|jpeg|webp`、≤10MB、扩展名与魔数一致；去重（同 sha256 复用）；存储 0600。
 - 提交前拦截（409）：工作台自有额度超限 `blocked_quota`（含 `scope`/`used`/`cap`）；`client_token` 幂等（重复 409 `duplicate_submit` 带 `generation_id`）；`paid_imagegen` 只读说明项不可执行（409 `model_not_executable`）；模型停用（409 `model_disabled`）；缺少密钥（409 `model_secret_missing`）；能力不相容（422 `capability_mismatch`）。
@@ -243,7 +247,8 @@ uv pip install --python .venv/bin/python -r requirements.txt
   - `tests/test_m5_maintenance.py`：gc/export/CLI、comfyui 占位接口与假适配器/端到端、模型连通测试
   - `tests/test_m5_e2e_smoke.py`：离线全链路冒烟（建 v1 → 存 v2 → diff → fake 生成 4 张 → 回滚 → 上传 → mock 反推 → adopt）
   - `tests/test_fix_round1.py`：回归测试（exit 17 超时→uncertain 及若干安全/一致性加固）
-  - `tests/test_m405_system_config.py`：模型能力声明与后端相容校验、能力指派与解析/按次指定（含改能力/改 kind 后 `incompatible`）、密钥设置/清除/不回显/校验/不可信文件拒绝覆盖/审计/导出、可替换 `SecretBackend`、用量聚合与额度状态、额度边界/负估价/在途预占、对话/反推限额拦截、无模型/无密钥零网络请求、旧付费守卫解耦断言、新种类连通与 `last_test`、生成按能力解析、v1→002 迁移升级
+  - `tests/test_m405_system_config.py`：模型能力声明与后端相容校验、能力指派与解析/按次指定（含改能力/改 kind 后 `incompatible`）、密钥设置/清除/不回显/校验/不可信文件拒绝覆盖/审计/导出、可替换 `SecretBackend`、用量聚合与额度状态、额度边界/负估价/在途预占、对话/反推限额拦截、无模型/无密钥零网络请求、旧付费守卫解耦断言、新种类连通与 `last_test`、生成按能力解析、v1→002→003 迁移升级
+  - `tests/test_m409_secret_file_backend.py`：默认本机只读密钥文件（目录 0700/文件 0600/符号链接/属主/不可读/启动拒绝）、原子写失败保留旧文件且无临时残留、脱敏（API/日志/审计/导出无明文）、不可信拒绝覆盖 409 与删除前校验（meta 0644 时真值不丢）、逐条钥匙串选择与不可用清晰报错（含状态/test 409 信号）、Security.framework 写入不吃 argv、`all_values` 零子进程/缓存优先、环境变量默认不读+显式开关、DB 只存引用名与来源、003 迁移回填/幂等/崩溃恢复、`_call_with_source` 签名判定、meta 来源刷新
 - 测试不会调用真实 `imagegen.py`（测试配置中的脚本路径指向 `tests/fake_imagegen.py`）。
 
 ## 8. 边界与不做的事
@@ -253,7 +258,7 @@ uv pip install --python .venv/bin/python -r requirements.txt
 - 产物只落 `$WB_HOME/outputs/`，由用户手动下载/另存；不自动写入其它目录。
 - 不做训练/LoRA/ControlNet 画布/局部重绘编辑器/视频/语音/排版/发布/GPU 推理/自动拉起 ComfyUI/团队审批流；不做多用户/登录系统。
 - 已知取舍/待定：
-  - 密钥存放位置（.env/钥匙串/单独表）、是否加密、脱敏字段与最终表结构待后续调研结论再定；当前实现已隔离在 `workbench/secrets.py` 的 `SecretBackend` 接口与 `secret-meta.json`，模型配置表不存密钥值。
+  - 密钥存放已定：默认本机只读密钥文件（`$WB_HOME/secrets.env` 0600、目录 0700、原子写）；系统钥匙串在设置里逐条可选（模型 `secret_source=keychain`）；环境变量默认不读，仅 `WB_ALLOW_ENV_KEYS=1` 显式回退；模型配置表只存引用名 `secret_name` 与来源 `secret_source`，不存密钥值；是否加密留待后续按需扩展（已隔离在 `workbench/secrets.py` 的 `SecretBackend` 接口）。
   - 不提供 `DELETE /api/models/{key}` 路由：当前不支持删除模型（可停用模型；能力指派/历史批次仍保留引用）。
   - 旧模型级限额字段（`daily_cap_cny`/`total_cap_cny`/`single_max_cny`）与 `aux_daily_cap_cny` 不再生效；只在「系统配置 → 额度与用量」配置唯一限额。
   - 额度拦截口径：生成按 `queued/running` 批次 `max(est_cost_cny - total_cost_cny, 0)` 计入在途预占，消除连续提交同一估价的整批超额窗口；`img2prompt` 异步 run 创建前已按已用（+在途）≥上限拦截、但其运行耗时短且无预估价字段，不另占额度；并发对话在请求期间（同步调用）也不占在途额度，极端并发下有单次超额小窗口（单用户本机可接受）。
@@ -268,9 +273,9 @@ uv pip install --python .venv/bin/python -r requirements.txt
   workbench/
     __main__.py            # serve | migrate | gc | export
     config.py              # WB_HOME、Settings、日志（不绑定厂商通道）
-    secrets.py             # SecretBackend 接口 + FileSecretBackend（secrets.env/Keychain/env 回退 + secret-meta.json）+ InMemorySecretBackend
+    secrets.py             # SecretBackend 接口 + LocalSecretFileBackend（默认本机只读密钥文件 secrets.env + 逐条钥匙串 + secret-meta.json + 启动校验）+ InMemorySecretBackend
     db.py                  # sqlite 连接、迁移、事务、种子
-    migrations/001_init.sql / 002_system_config.sql  # 002：模型种类扩展、capability_models、last_test
+    migrations/001_init.sql / 002_system_config.sql / 003_secret_source.sql  # 002：模型种类扩展、capability_models、last_test；003：secret_name/secret_source
     paid.py                # 可选 paid_imagegen/paid_guard 子进程封装（status/budget/report/estimate/probe/kill + 缓存）
     queue.py               # 单 worker 串行队列（fan-out/节流/回队/恢复/产物）
     services/              # prompts, versions, diffing, models(能力/密钥/指派), quota(账本), generations, chat, img2prompt, images, audit, llm_json, maintenance

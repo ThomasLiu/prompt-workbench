@@ -312,6 +312,12 @@ export async function renderConfig(root, ctx, routeInfo = {}) {
   }
 
   // ---------- 密钥弹窗 ----------
+  function sourceLabel(source) {
+    if (source === "keychain") return "系统钥匙串";
+    if (source === "external") return "由可选付费后端脚本自行管理";
+    return "本机只读密钥文件（默认）";
+  }
+
   function openSecretModal(model, mode = "set") {
     const changing = mode === "change" || (model.secret_configured && mode === "set");
     const input = h("input", {
@@ -361,6 +367,7 @@ export async function renderConfig(root, ctx, routeInfo = {}) {
       "div",
       {},
       h("div", { class: "small muted", style: { marginBottom: "6px" } }, `模型：${model.display_name}（${model.secret_name || "—"}）`),
+      h("div", { class: "small muted", style: { marginBottom: "6px" } }, `存放位置：${sourceLabel(model.secret_source)}`),
       input,
       errBox,
       h("div", { class: "row", style: { marginTop: "8px" } }, saveBtn, cancelBtn),
@@ -407,6 +414,25 @@ export async function renderConfig(root, ctx, routeInfo = {}) {
     enabledCb.checked = src ? !!src.enabled : true;
     const defaultCb = h("input", { type: "checkbox" });
     defaultCb.checked = src ? !!src.is_default : false;
+    const secretSourceSel = h("select", {});
+    function renderSecretSource(preferred) {
+      clear(secretSourceSel);
+      const paid = kind === "paid_imagegen";
+      const choices = paid
+        ? [["external", "由付费后端脚本管理（external）"]]
+        : [
+            ["file", "本机只读密钥文件（默认）"],
+            ["keychain", "系统钥匙串"],
+          ];
+      for (const [v, label] of choices) secretSourceSel.appendChild(h("option", { value: v }, label));
+      let desired = preferred;
+      if (paid) desired = "external";
+      else if (desired !== "file" && desired !== "keychain") {
+        desired = src?.secret_source === "keychain" ? "keychain" : "file";
+      }
+      secretSourceSel.value = desired;
+    }
+    renderSecretSource(src?.secret_source);
 
     const urlIn = h("input", {
       value: "",
@@ -488,6 +514,7 @@ export async function renderConfig(root, ctx, routeInfo = {}) {
       kind = newKind;
       capsState = defaultCapsForKind(kind);
       loadJsonFromSrc(null);
+      renderSecretSource(secretSourceSel.value);
       if (presetCapability && CAP_CHECK_LABELS[presetCapability] && capCheckboxesForKind(kind).includes(presetCapability)) {
         capsState[presetCapability] = true;
       }
@@ -517,6 +544,17 @@ export async function renderConfig(root, ctx, routeInfo = {}) {
       h("div", { class: "full" }, urlIn),
       h("label", {}, "模型名"),
       h("div", { class: "full" }, modelNameIn),
+      h("label", {}, "密钥来源"),
+      h(
+        "div",
+        { class: "full" },
+        secretSourceSel,
+        h(
+          "div",
+          { class: "small muted", style: { marginTop: "4px" } },
+          "默认存本机只读密钥文件（目录 0700 / 文件 0600 / 原子写）；逐条可选系统钥匙串；环境变量默认不读（仅 WB_ALLOW_ENV_KEYS=1 显式回退）。模型配置只存引用名与来源，不存密钥值。"
+        )
+      ),
       h(
         "label",
         {},
@@ -592,6 +630,7 @@ export async function renderConfig(root, ctx, routeInfo = {}) {
             params_schema: schema,
             default_params: defaults,
             backend_config: backend,
+            secret_source: secretSourceSel.value,
           };
           try {
             if (isEdit) {
@@ -631,6 +670,7 @@ export async function renderConfig(root, ctx, routeInfo = {}) {
       configured
         ? h("span", { class: "small ok-text" }, `密钥：已配置（尾号 ${m.masked_tail || "—"}）`)
         : h("span", { class: "small warn-text" }, "密钥：未配置"),
+      h("span", { class: "small muted" }, `来源：${sourceLabel(m.secret_source)}`),
       h(
         "button",
         { class: "small", type: "button", onClick: () => openSecretModal(m, configured ? "change" : "set") },

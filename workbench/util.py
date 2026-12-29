@@ -193,16 +193,38 @@ def safe_join_inside(base: Path, rel_path: str) -> Path:
 
 
 def write_file_0600(path: Path, data: bytes) -> None:
+    """原子写 0600：同目录临时文件（O_EXCL）+ fsync + chmod + replace；失败清理临时文件、不破坏旧文件。"""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp.%d" % os.getpid())
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    tmp = path.with_name(".%s.tmp.%d.%s" % (path.name, os.getpid(), os.urandom(6).hex()))
+    created = False
     try:
-        os.write(fd, data)
-        os.fsync(fd)
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        created = True
+        try:
+            view = memoryview(data)
+            written = 0
+            while written < len(view):
+                written += os.write(fd, view[written:])
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.chmod(str(tmp), 0o600)
+        os.replace(str(tmp), str(path))
+        created = False
+        try:
+            dir_fd = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
     finally:
-        os.close(fd)
-    os.chmod(str(tmp), 0o600)
-    os.replace(str(tmp), str(path))
+        if created:
+            try:
+                os.unlink(str(tmp))
+            except OSError:
+                pass
 
 
 def dir_size_bytes(path: Path) -> int:

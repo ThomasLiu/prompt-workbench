@@ -12,7 +12,7 @@ from typing import Any
 import httpx
 
 from ..config import Settings
-from ..secrets import SecretBackend
+from ..secrets import SecretBackend, secret_get
 from ..services.models import model_display, model_secret_names_from
 from ..util import redact
 from .base import LLMError, LLMResult
@@ -40,7 +40,8 @@ class OpenAICompatAdapter:
 
     def _secret(self) -> tuple[str | None, str | None]:
         names, primary = model_secret_names_from(self.model)
-        key = self.secrets.get(primary) if primary else None
+        source = str(self.model.get("secret_source") or "file")
+        key = secret_get(self.secrets, primary, source) if primary else None
         return primary, key
 
     def chat(

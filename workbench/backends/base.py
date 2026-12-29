@@ -13,7 +13,7 @@ SECRET_RE = re.compile(r"\{\{secret:([A-Z0-9_]+)\}\}")
 
 class SecretMissing(RuntimeError):
     def __init__(self, name: str):
-        super().__init__("未配置密钥 %s（请在 $WB_HOME/secrets.env（0600）或 Keychain 配置）" % name)
+        super().__init__("未配置密钥 %s（请在系统配置 → 模型管理 填写密钥：默认本机只读密钥文件，或按模型选用系统钥匙串）" % name)
         self.name = name
 
 
@@ -34,7 +34,12 @@ def resolve_placeholder(inner: str, ctx: dict[str, Any]) -> Any:
     if inner.startswith("secret:"):
         name = inner[len("secret:") :]
         secrets = ctx.get("secrets")
-        val = secrets.get(name) if secrets is not None else None
+        if secrets is None:
+            val = None
+        else:
+            from ..secrets import secret_get
+
+            val = secret_get(secrets, name, str(ctx.get("secret_source") or "file"))
         if not val:
             raise SecretMissing(name)
         return val

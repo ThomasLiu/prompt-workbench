@@ -51,6 +51,11 @@ def _cmd_serve(args) -> int:
         return 2
     settings = Settings.load()
     settings.ensure_dirs()
+    try:
+        settings.validate_secrets()
+    except Exception as e:
+        print("拒绝启动：%s" % e, file=sys.stderr)
+        return 2
     migrate(settings)
     import uvicorn
 

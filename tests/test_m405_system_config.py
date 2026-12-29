@@ -846,7 +846,7 @@ def test_migration_002_preserves_existing_data_and_foreign_keys(tmp_path, monkey
     monkeypatch.setenv("WB_HOME", str(home))
     monkeypatch.setenv("WB_DISABLE_KEYCHAIN", "1")
     settings = Settings.load(overrides={"disable_keychain": True})
-    assert migrate(settings) == [2]
+    assert migrate(settings) == [2, 3]
     assert migrate(settings) == []
     conn = connect(settings)
     try:
@@ -910,7 +910,10 @@ def test_secrets_untrusted_file_not_overwritten(wb):
         assert "符号链接" in r3.json()["error"]["message"]
         assert p.is_symlink()
         assert real.read_text(encoding="utf-8") == real_content
-        assert c.get("/api/models/untrust-m2").json()["secret_configured"] is False
+        # 评审第 1 轮 P3：运行期存储不可信时状态接口不再静默当未配置（409 明确信号）
+        rg = c.get("/api/models/untrust-m2")
+        assert rg.status_code == 409, rg.text
+        assert rg.json()["error"]["code"] == "secret_store_untrusted"
 
 
 def test_secret_masked_tail_thresholds(client):

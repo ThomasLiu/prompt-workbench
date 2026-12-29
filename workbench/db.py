@@ -204,8 +204,8 @@ def _seed_defaults(conn: sqlite3.Connection) -> None:
                 """INSERT INTO model_configs
                    (key, display_name, backend_kind, enabled, is_default, provider, model_name,
                     capabilities_json, params_schema_json, default_params_json, backend_config_json,
-                    created_at, updated_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    secret_name, secret_source, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     key,
                     display_name,
@@ -218,6 +218,8 @@ def _seed_defaults(conn: sqlite3.Connection) -> None:
                     json.dumps(schema, ensure_ascii=False),
                     json.dumps(defaults, ensure_ascii=False),
                     json.dumps(backend, ensure_ascii=False),
+                    None,
+                    "external" if backend_kind == "paid_imagegen" else "file",
                     ts,
                     ts,
                 ),
@@ -262,8 +264,38 @@ def migrate(settings: Settings) -> list[int]:
                     pass
                 raise
             applied.append(version)
+        # 幂等回填：每次 migrate 都重跑，避免 003 版本已记录但回填未完成时永久跳过
+        _backfill_secret_columns(conn)
         conn.execute("PRAGMA foreign_keys=ON")
         _seed_defaults(conn)
     finally:
         conn.close()
     return applied
+
+
+def _backfill_secret_columns(conn: sqlite3.Connection) -> None:
+    """003 升级：按既有 model_configs 计算并回填 secret_name / secret_source（只存引用名与来源）。"""
+    from .services.models import model_secret_names
+
+    rows = conn.execute(
+        "SELECT id, key, backend_kind, backend_config_json, secret_source FROM model_configs"
+    ).fetchall()
+    with tx(conn):
+        for r in rows:
+            kind = str(r["backend_kind"] or "")
+            try:
+                backend = json.loads(r["backend_config_json"] or "{}")
+            except Exception:
+                backend = {}
+            if not isinstance(backend, dict):
+                backend = {}
+            _names, primary = model_secret_names(kind, str(r["key"] or ""), backend)
+            if kind == "paid_imagegen":
+                source = "external"
+                primary = None
+            else:
+                source = r["secret_source"] if r["secret_source"] in ("file", "keychain") else "file"
+            conn.execute(
+                "UPDATE model_configs SET secret_name=?, secret_source=? WHERE id=?",
+                (primary, source, r["id"]),
+            )

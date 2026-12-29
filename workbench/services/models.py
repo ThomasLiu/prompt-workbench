@@ -11,7 +11,17 @@ from typing import Any
 
 from ..api.errors import ApiError, conflict, not_found, unprocessable
 from ..db import tx
-from ..secrets import SECRET_NAME_RE, SecretStoreError, SecretValidationError
+from ..secrets import (
+    SECRET_NAME_RE,
+    SECRET_SOURCES,
+    SecretStoreError,
+    SecretStoreUnavailableError,
+    SecretValidationError,
+    secret_delete,
+    secret_get,
+    secret_set,
+    secret_status,
+)
 from ..util import now_iso
 from .audit import audit_event
 
@@ -99,14 +109,66 @@ def model_secret_names(kind: str, key: str, backend_config: Any) -> tuple[list[s
 
 
 def model_secret_names_from(model: dict[str, Any]) -> tuple[list[str], str | None]:
-    return model_secret_names(str(model.get("backend_kind") or ""), str(model.get("key") or ""), model.get("backend_config") or {})
+    kind = str(model.get("backend_kind") or "")
+    if str(model.get("secret_source") or "") == "external":
+        return [], None
+    names, primary = model_secret_names(kind, str(model.get("key") or ""), model.get("backend_config") or {})
+    stored = model.get("secret_name")
+    if isinstance(stored, str) and SECRET_NAME_RE.match(stored):
+        if stored not in names:
+            names = sorted(set(names) | {stored})
+        if primary is None:
+            primary = stored
+    return names, primary
+
+
+def _secret_source_of(model: dict[str, Any]) -> str:
+    kind = str(model.get("backend_kind") or "")
+    source = str(model.get("secret_source") or "").strip()
+    if source in SECRET_SOURCES:
+        return source
+    return "external" if kind == "paid_imagegen" else "file"
 
 
 def required_missing_secrets(model: dict[str, Any], secrets: Any) -> list[str]:
     names, _primary = model_secret_names_from(model)
     if not names or secrets is None:
         return names
-    return [n for n in names if not secrets.get(n)]
+    source = _secret_source_of(model)
+    missing: list[str] = []
+    for n in names:
+        st = secret_status(secrets, n, source)
+        if not st.configured:
+            missing.append(n)
+    return missing
+
+
+def _secret_status_or_conflict(secrets: Any, name: str, source: str, model_key: Any) -> Any:
+    """状态查询：区分「未配置」与「存储不可信 / 来源不可用」，后者映射为 409 明确信号。"""
+    try:
+        return secret_status(secrets, name, source)
+    except SecretStoreUnavailableError as e:
+        raise conflict(
+            "secret_keychain_unavailable",
+            str(e),
+            {"model_key": model_key, "secret_name": name, "secret_source": source},
+        )
+    except SecretStoreError as e:
+        raise conflict("secret_store_untrusted", str(e), {"model_key": model_key, "secret_name": name})
+
+
+def _ensure_secret_source_available(secrets: Any, source: str, model_key: Any) -> None:
+    if source != "keychain" or secrets is None:
+        return
+    avail = getattr(secrets, "keychain_available", None)
+    if callable(avail):
+        ok, reason = avail()
+        if not ok:
+            raise conflict(
+                "secret_keychain_unavailable",
+                "系统钥匙串不可用：%s" % reason,
+                {"model_key": model_key, "secret_source": "keychain"},
+            )
 
 
 def has_capability(model: dict[str, Any], capability: str) -> bool:
@@ -155,13 +217,22 @@ def parse_model_row(row: sqlite3.Row | dict, *, admin: bool = False, secrets: An
     default_params = _json_load(d.get("default_params_json"), {})
     backend_config = _json_load(d.get("backend_config_json"), {})
     clean_backend, _placeholder_names = sanitize_backend_config(backend_config)
-    secret_names, primary_secret = model_secret_names(
-        str(d.get("backend_kind") or ""), str(d.get("key") or ""), backend_config
-    )
+    kind = str(d.get("backend_kind") or "")
+    secret_names, primary_secret = model_secret_names(kind, str(d.get("key") or ""), backend_config)
+    stored_name = d.get("secret_name")
+    if isinstance(stored_name, str) and SECRET_NAME_RE.match(stored_name):
+        if stored_name not in secret_names:
+            secret_names = sorted(set(secret_names) | {stored_name})
+        if primary_secret is None:
+            primary_secret = stored_name
+    stored_source = d.get("secret_source")
+    secret_source = stored_source if stored_source in SECRET_SOURCES else ("external" if kind == "paid_imagegen" else "file")
+    if secret_source == "external":
+        secret_names, primary_secret = [], None
     secret_configured: bool | None = None
     masked_tail: str | None = None
     if primary_secret is not None and secrets is not None:
-        st = secrets.status(primary_secret)
+        st = _secret_status_or_conflict(secrets, primary_secret, secret_source, d.get("key"))
         secret_configured = bool(st.configured)
         masked_tail = st.masked_tail if st.configured else None
     last_test = None
@@ -185,6 +256,7 @@ def parse_model_row(row: sqlite3.Row | dict, *, admin: bool = False, secrets: An
         "backend_config": clean_backend if isinstance(clean_backend, dict) else {},
         "secret_names": secret_names,
         "secret_name": primary_secret,
+        "secret_source": secret_source,
         "secret_configured": secret_configured,
         "masked_tail": masked_tail,
         "last_test": last_test,
@@ -594,6 +666,29 @@ def validate_model_payload(
             if any(c != "auto" for c in candidates):
                 raise _invalid("paid_imagegen 当前仅支持 provider=auto（wrapper 无公开 --provider）", {"provider": candidates})
             provider = "auto"
+    raw_source = data.get("secret_source")
+    if raw_source is None or (isinstance(raw_source, str) and not raw_source.strip()):
+        secret_source = "external" if kind == "paid_imagegen" else "file"
+    elif isinstance(raw_source, str) and raw_source in SECRET_SOURCES:
+        secret_source = raw_source
+    else:
+        raise _invalid("secret_source 非法（可选 file/keychain/external）", {"allowed": list(SECRET_SOURCES)})
+    if kind == "paid_imagegen":
+        if secret_source != "external":
+            raise _invalid("paid_imagegen 模型密钥由外部脚本管理（secret_source 必须为 external）")
+    elif secret_source == "external":
+        raise _invalid("仅 paid_imagegen 模型可使用 secret_source=external")
+    top_secret_name = data.get("secret_name")
+    if top_secret_name is not None:
+        if not isinstance(top_secret_name, str) or not SECRET_NAME_RE.match(top_secret_name):
+            raise _invalid("secret_name 非法（大写字母/数字/下划线）")
+        if kind == "paid_imagegen":
+            raise _invalid("paid_imagegen 模型不使用工作台密钥引用名")
+        backend = dict(backend)
+        backend["secret_name"] = top_secret_name
+    _names, primary_secret = model_secret_names(kind, model_key, backend)
+    if secret_source == "external":
+        primary_secret = None
     return {
         "key": model_key,
         "display_name": display_name,
@@ -606,6 +701,8 @@ def validate_model_payload(
         "params_schema": schema,
         "default_params": defaults,
         "backend_config": backend,
+        "secret_name": primary_secret,
+        "secret_source": secret_source,
     }
 
 
@@ -621,12 +718,15 @@ def _row_values(v: dict[str, Any], ts: str) -> tuple:
         json.dumps(v["params_schema"], ensure_ascii=False),
         json.dumps(v["default_params"], ensure_ascii=False),
         json.dumps(v["backend_config"], ensure_ascii=False),
+        v.get("secret_name"),
+        v.get("secret_source") or "file",
         ts,
     )
 
 
 def create_model(conn: sqlite3.Connection, payload: dict[str, Any], *, secrets: Any = None) -> dict[str, Any]:
     v = validate_model_payload(payload)
+    _ensure_secret_source_available(secrets, v["secret_source"], v["key"])
     ts = now_iso()
     exists = conn.execute("SELECT 1 FROM model_configs WHERE key=?", (v["key"],)).fetchone()
     if exists:
@@ -638,9 +738,9 @@ def create_model(conn: sqlite3.Connection, payload: dict[str, Any], *, secrets: 
             """INSERT INTO model_configs
                (key, display_name, backend_kind, enabled, is_default, provider, model_name,
                 capabilities_json, params_schema_json, default_params_json, backend_config_json,
-                created_at, updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (v["key"],) + _row_values(v, ts)[:10] + (ts, ts),
+                secret_name, secret_source, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (v["key"],) + _row_values(v, ts)[:12] + (ts, ts),
         )
         audit_event(
             conn,
@@ -676,6 +776,11 @@ def update_model(conn: sqlite3.Connection, key: str, payload: dict[str, Any], *,
     merged_payload = dict(existing)
     merged_payload.update(payload or {})
     merged_payload["key"] = key
+    if "secret_name" not in (payload or {}):
+        merged_payload.pop("secret_name", None)
+    kind_changed = new_kind is not None and new_kind != existing["backend_kind"]
+    if kind_changed and "secret_source" not in (payload or {}):
+        merged_payload.pop("secret_source", None)
     # PATCH 语义：只覆盖传入字段
     for field in ("display_name", "backend_kind", "capabilities", "params_schema", "default_params", "backend_config"):
         if field not in (payload or {}):
@@ -692,6 +797,7 @@ def update_model(conn: sqlite3.Connection, key: str, payload: dict[str, Any], *,
             elif field == "display_name":
                 merged_payload[field] = existing["display_name"]
     v = validate_model_payload(merged_payload, key=key, existing_provider=existing.get("provider"))
+    _ensure_secret_source_available(secrets, v["secret_source"], key)
     ts = now_iso()
     with tx(conn):
         if v["is_default"]:
@@ -700,7 +806,7 @@ def update_model(conn: sqlite3.Connection, key: str, payload: dict[str, Any], *,
         conn.execute(
             """UPDATE model_configs SET display_name=?, backend_kind=?, enabled=?, is_default=?, provider=?,
                model_name=?, capabilities_json=?, params_schema_json=?, default_params_json=?,
-               backend_config_json=?, updated_at=? WHERE key=?""",
+               backend_config_json=?, secret_name=?, secret_source=?, updated_at=? WHERE key=?""",
             vals + (key,),
         )
         audit_event(
@@ -745,7 +851,8 @@ def set_model_secret(
 ) -> dict[str, Any]:
     raw = get_model(conn, key, raw=True)
     names, primary = model_secret_names_from(raw)
-    if not names:
+    source = _secret_source_of(raw)
+    if not names or source == "external":
         raise unprocessable(
             "secret_not_supported",
             "该模型类型不使用工作台密钥（可选付费后端的凭据由外部脚本管理）",
@@ -759,9 +866,15 @@ def set_model_secret(
             {"model_key": key, "allowed_secret_names": names},
         )
     try:
-        st = settings.secrets.set(target, value)
+        st = secret_set(settings.secrets, target, value, source)
     except SecretValidationError as e:
         raise unprocessable("secret_invalid", str(e), {"model_key": key, "secret_name": target})
+    except SecretStoreUnavailableError as e:
+        raise conflict(
+            "secret_keychain_unavailable",
+            str(e),
+            {"model_key": key, "secret_name": target, "secret_source": source},
+        )
     except SecretStoreError as e:
         raise conflict("secret_store_untrusted", str(e), {"model_key": key, "secret_name": target})
     with tx(conn):
@@ -784,7 +897,8 @@ def set_model_secret(
 def delete_model_secret(conn: sqlite3.Connection, settings, key: str, *, secret_name: str | None = None) -> dict[str, Any]:
     raw = get_model(conn, key, raw=True)
     names, primary = model_secret_names_from(raw)
-    if not names:
+    source = _secret_source_of(raw)
+    if not names or source == "external":
         raise unprocessable(
             "secret_not_supported",
             "该模型类型不使用工作台密钥（可选付费后端的凭据由外部脚本管理）",
@@ -797,8 +911,17 @@ def delete_model_secret(conn: sqlite3.Connection, settings, key: str, *, secret_
             "该模型未声明密钥名：%s" % target,
             {"model_key": key, "allowed_secret_names": names},
         )
-    settings.secrets.delete(target)
-    st = settings.secrets.status(target)
+    try:
+        secret_delete(settings.secrets, target, source)
+        st = secret_status(settings.secrets, target, source)
+    except SecretStoreUnavailableError as e:
+        raise conflict(
+            "secret_keychain_unavailable",
+            str(e),
+            {"model_key": key, "secret_name": target, "secret_source": source},
+        )
+    except SecretStoreError as e:
+        raise conflict("secret_store_untrusted", str(e), {"model_key": key, "secret_name": target})
     with tx(conn):
         audit_event(
             conn,
@@ -823,7 +946,11 @@ def test_model(conn: sqlite3.Connection, paid, key: str, *, settings=None) -> di
         res = paid.probe(str(backend.get("paid_bot") or "bot-12"))
     elif kind in TEXT_BACKEND_KINDS:
         names, primary = model_secret_names_from(raw)
-        secret_ok = bool(settings and primary and settings.secrets.get(primary))
+        source = _secret_source_of(raw)
+        secret_ok = False
+        if settings and primary:
+            st = _secret_status_or_conflict(settings.secrets, primary, source, key)
+            secret_ok = bool(st.configured)
         if not names or not secret_ok:
             res = {"ok": False, "detail": "未配置密钥 %s" % (primary or (names[0] if names else "")), "exit_code": None}
         else:
@@ -834,7 +961,7 @@ def test_model(conn: sqlite3.Connection, paid, key: str, *, settings=None) -> di
                 import httpx
 
                 try:
-                    tok = settings.secrets.get(primary) or ""
+                    tok = secret_get(settings.secrets, primary, source) or ""
                     headers = {"Authorization": "Bearer " + tok} if tok else {}
                     with httpx.Client(timeout=10.0, follow_redirects=False) as hc:
                         resp = hc.get(base_url, headers=headers)
@@ -942,6 +1069,7 @@ def list_capabilities(conn: sqlite3.Connection, *, secrets: Any = None) -> list[
                         "key": effective["key"],
                         "display_name": effective["display_name"],
                         "secret_name": effective.get("secret_name"),
+                        "secret_source": effective.get("secret_source"),
                         "secret_configured": effective.get("secret_configured"),
                         "masked_tail": effective.get("masked_tail"),
                     }
@@ -954,6 +1082,7 @@ def list_capabilities(conn: sqlite3.Connection, *, secrets: Any = None) -> list[
                         "display_name": m["display_name"],
                         "is_default": m["is_default"],
                         "secret_name": m.get("secret_name"),
+                        "secret_source": m.get("secret_source"),
                         "secret_configured": m.get("secret_configured"),
                         "masked_tail": m.get("masked_tail"),
                     }
@@ -1087,7 +1216,20 @@ def resolve_capability_model(
                 {"capability": capability},
             )
     if require_secret:
-        missing = required_missing_secrets(model, secrets)
+        try:
+            missing = required_missing_secrets(model, secrets)
+        except SecretStoreUnavailableError as e:
+            raise conflict(
+                "secret_keychain_unavailable",
+                str(e),
+                {"model_key": model["key"], "capability": capability, "secret_source": _secret_source_of(model)},
+            )
+        except SecretStoreError as e:
+            raise conflict(
+                "secret_store_untrusted",
+                str(e),
+                {"model_key": model["key"], "capability": capability},
+            )
         if missing:
             raise conflict(
                 "model_secret_missing",

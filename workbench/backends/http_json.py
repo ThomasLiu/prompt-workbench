@@ -145,7 +145,13 @@ def execute(
 ) -> dict[str, Any]:
     """执行一次 http_json 生图（单张）。抛 HttpJsonError 表示失败。"""
     backend = model_cfg.get("backend_config") or {}
-    ctx = {"positive": positive, "negative": negative, "params": params, "secrets": secrets}
+    ctx = {
+        "positive": positive,
+        "negative": negative,
+        "params": params,
+        "secrets": secrets,
+        "secret_source": str(model_cfg.get("secret_source") or "file"),
+    }
     try:
         url = render_string(str(backend.get("url") or ""), ctx)
         headers = render_template(backend.get("headers") or {}, ctx)
@@ -211,7 +217,13 @@ def execute(
 
 def test_connectivity(model_cfg: dict[str, Any], secrets: Any = None) -> dict[str, Any]:
     backend = model_cfg.get("backend_config") or {}
-    ctx = {"positive": "", "negative": "", "params": {}, "secrets": secrets}
+    ctx = {
+        "positive": "",
+        "negative": "",
+        "params": {},
+        "secrets": secrets,
+        "secret_source": str(model_cfg.get("secret_source") or "file"),
+    }
     try:
         url = render_string(str(backend.get("url") or ""), ctx)
         headers = render_template(backend.get("headers") or {}, ctx)
