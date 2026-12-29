@@ -202,26 +202,50 @@ function hhmmNow() {
 
 export async function renderConfig(root, ctx, routeInfo = {}) {
   let activeTab = routeInfo.tab || "models";
+  let pendingFocusQuota = routeInfo.focus === "quota-heading";
   const state = {
     models: [],
     capabilities: [],
     quota: null,
     info: null,
     secretSavedAt: {},
+    capabilitySavedAt: {},
   };
 
   const tabsEl = h("div", { class: "tabs", role: "tablist", "aria-label": "系统配置页签" });
   const tabButtons = [];
   const contentEl = h("div", { role: "tabpanel" });
 
-  function selectTab(tab) {
-    activeTab = tab;
+  function applyTabSelection(tab) {
     for (const b of tabButtons) {
       const sel = b.dataset.tab === tab;
       b.setAttribute("aria-selected", sel ? "true" : "false");
       b.tabIndex = sel ? 0 : -1;
     }
-    ctx.navigate(`#/config?tab=${tab}`);
+  }
+
+  async function selectTab(tab, opts = {}) {
+    const changed = tab !== activeTab;
+    activeTab = tab;
+    applyTabSelection(tab);
+    if (!changed) {
+      if (opts.focusTab) {
+        const cur = tabButtons.find((b) => b.dataset.tab === tab);
+        if (cur) cur.focus();
+      }
+      return;
+    }
+    // 页内切换页签（不重走 route()，避免重建页签 DOM 导致键盘焦点丢失）
+    try {
+      history.replaceState(null, "", `#/config?tab=${tab}`);
+    } catch (_e) {
+      /* ignore */
+    }
+    if (opts.focusTab) {
+      const nb = tabButtons.find((b) => b.dataset.tab === tab);
+      if (nb) nb.focus();
+    }
+    await renderActiveTab();
   }
 
   TAB_LABELS.forEach(([key, label], idx) => {
@@ -241,10 +265,7 @@ export async function renderConfig(root, ctx, routeInfo = {}) {
             e.preventDefault();
             const next = (idx + (e.key === "ArrowRight" ? 1 : TAB_LABELS.length - 1)) % TAB_LABELS.length;
             const nb = tabButtons[next];
-            if (nb) {
-              nb.focus();
-              selectTab(nb.dataset.tab);
-            }
+            if (nb) selectTab(nb.dataset.tab, { focusTab: true });
           }
         },
       },
@@ -833,7 +854,7 @@ export async function renderConfig(root, ctx, routeInfo = {}) {
       clear(contentEl).appendChild(h("div", { class: "panel error-text" }, fmtErr(e)));
       return;
     }
-    const savedAt = {};
+    const savedAtMap = state.capabilitySavedAt;
     const box = h(
       "div",
       { class: "panel" },
@@ -884,7 +905,7 @@ export async function renderConfig(root, ctx, routeInfo = {}) {
         )
       );
       sel.value = row.selected_model_key || "";
-      const saveMsg = h("div", { class: "small ok-text" });
+      const saveMsg = h("div", { class: "small ok-text" }, savedAtMap[row.capability] ? `已保存 ${savedAtMap[row.capability]}` : "");
       const errMsg = h("div", { class: "small error-text" });
       const prevValue = row.selected_model_key || "";
       sel.addEventListener("change", async () => {
@@ -897,10 +918,8 @@ export async function renderConfig(root, ctx, routeInfo = {}) {
           });
           const idx = state.capabilities.findIndex((c) => c.capability === row.capability);
           if (idx >= 0) state.capabilities[idx] = updated;
-          savedAt[row.capability] = hhmmNow();
-          saveMsg.textContent = `已保存 ${savedAt[row.capability]}`;
-          sel.blur();
-          renderAbilitiesTab();
+          savedAtMap[row.capability] = hhmmNow();
+          await renderAbilitiesTab();
         } catch (e) {
           sel.value = prevValue;
           errMsg.textContent = "没保存上：" + fmtErr(e);
@@ -956,7 +975,7 @@ export async function renderConfig(root, ctx, routeInfo = {}) {
   }
 
   // ---------- 页签：额度与用量 ----------
-  async function renderQuotaTab() {
+  async function renderQuotaTab(shouldFocusHeading = false) {
     contentEl.setAttribute("aria-labelledby", "cfg-tab-quota");
     let d;
     try {
@@ -994,7 +1013,7 @@ export async function renderConfig(root, ctx, routeInfo = {}) {
       if (!s) return { ok: true, value: null };
       if (!/^\d+(\.\d{1,2})?$/.test(s)) return { ok: false, value: null };
       const n = Number(s);
-      if (!Number.isFinite(n) || n < 0) return { ok: false, value: null };
+      if (!Number.isFinite(n) || n <= 0) return { ok: false, value: null };
       return { ok: true, value: n };
     }
 
@@ -1172,13 +1191,16 @@ export async function renderConfig(root, ctx, routeInfo = {}) {
       formErr.textContent = "";
       const cur = state.quota || d;
       if (form.enabled) {
-        let newCap = null;
-        if (daily.value !== null && daily.value < cur.today_used_cny) newCap = daily.value;
-        else if (total.value !== null && total.value < cur.today_used_cny) newCap = total.value;
-        if (newCap !== null) {
+        let risk = null;
+        if (daily.value !== null && daily.value < cur.today_used_cny) {
+          risk = { label: "今日已用", used: cur.today_used_cny, value: daily.value };
+        } else if (total.value !== null && total.value < cur.total_used_cny) {
+          risk = { label: "累计已用", used: cur.total_used_cny, value: total.value };
+        }
+        if (risk) {
           const ok = await confirmDialog(
             "确认保存额度",
-            `今日已用 ${fmtYuan(cur.today_used_cny)}，新额度 ${fmtYuan(newCap)} 低于已用金额，保存后新的操作会被拦下。仍然保存？`,
+            `${risk.label} ${fmtYuan(risk.used)}，新额度 ${fmtYuan(risk.value)} 低于已用金额，保存后新的操作会被拦下。仍然保存？`,
             { confirmLabel: "仍然保存", cancelLabel: "取消" }
           );
           if (!ok) return;
@@ -1220,7 +1242,7 @@ export async function renderConfig(root, ctx, routeInfo = {}) {
     });
     renderQuotaForm();
     updateWarnings();
-    if (routeInfo.tab === "quota" || routeInfo.focus === "quota-heading") {
+    if (shouldFocusHeading) {
       try {
         heading.focus();
       } catch (_e) {
@@ -1331,17 +1353,16 @@ export async function renderConfig(root, ctx, routeInfo = {}) {
 
   // ---------- 路由（页签） ----------
   async function renderActiveTab() {
-    for (const b of tabButtons) {
-      const sel = b.dataset.tab === activeTab;
-      b.setAttribute("aria-selected", sel ? "true" : "false");
-      b.tabIndex = sel ? 0 : -1;
-    }
+    applyTabSelection(activeTab);
     contentEl.setAttribute("aria-labelledby", `cfg-tab-${activeTab}`);
     clear(contentEl).appendChild(h("div", { class: "loading" }, "加载中…"));
     if (activeTab === "models") await renderModelsTab();
     else if (activeTab === "abilities") await renderAbilitiesTab();
-    else if (activeTab === "quota") await renderQuotaTab();
-    else await renderStatusTab();
+    else if (activeTab === "quota") {
+      const focusHeading = pendingFocusQuota;
+      pendingFocusQuota = false;
+      await renderQuotaTab(focusHeading);
+    } else await renderStatusTab();
   }
 
   ctx.setCleanup(() => {});

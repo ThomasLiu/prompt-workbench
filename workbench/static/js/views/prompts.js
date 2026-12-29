@@ -217,6 +217,7 @@ export async function renderPromptDetail(root, promptId, ctx) {
     quota: ctx.getQuota ? ctx.getQuota() : null,
     chatDraft: "",
     chatError: null,
+    chatQuotaBlock: null,
     genQuotaBlock: null,
     viewedVersionId: detail.prompt.head_version_id,
     viewedVersion: null,
@@ -751,7 +752,9 @@ export async function renderPromptDetail(root, promptId, ctx) {
     if (!state.activeThreadId) msgBox.appendChild(h("div", { class: "small muted" }, "还没有对话，点「新对话」开始。"));
     for (const m of state.messages) msgBox.appendChild(chatMsgEl(m));
 
-    const quotaInfo = quotaExceededInfo(state.quota);
+    const liveQuota = (ctx.getQuota && ctx.getQuota()) || state.quota || null;
+    state.quota = liveQuota;
+    const quotaInfo = quotaExceededInfo(liveQuota) || (liveQuota ? null : state.chatQuotaBlock);
     const modelReady = chatModelReady();
     const alerts = h("div");
     if (!modelReady) {
@@ -878,13 +881,14 @@ export async function renderPromptDetail(root, promptId, ctx) {
     if (!raw || state.chatSending) return;
     state.chatDraft = input.value;
     state.chatError = null;
+    state.chatQuotaBlock = null;
     try {
       if (ctx.refreshQuota) await ctx.refreshQuota();
       state.quota = ctx.getQuota ? ctx.getQuota() : state.quota;
     } catch (_e) {
       /* ignore */
     }
-    const qInfo = quotaExceededInfo(state.quota);
+    const qInfo = quotaExceededInfo(state.quota) || state.chatQuotaBlock;
     if (qInfo) {
       renderChatBody();
       return;
@@ -905,6 +909,7 @@ export async function renderPromptDetail(root, promptId, ctx) {
         base_version_id: state.chatBaseVersionId || state.detail.prompt.head_version_id,
       });
       state.chatContinueCandidate = null;
+      state.chatQuotaBlock = null;
       state.chatDraft = "";
       input.value = "";
       if (ctx.refreshQuota) await ctx.refreshQuota();
@@ -913,7 +918,14 @@ export async function renderPromptDetail(root, promptId, ctx) {
       await reloadDetail();
     } catch (e) {
       if (e.code === "blocked_quota") {
+        // 先刷新额度再渲染，避免本地缓存未超限时既不提示又无反馈；刷新失败则用服务端 details 兜底
+        try {
+          if (ctx.refreshQuota) await ctx.refreshQuota();
+        } catch (_e) {
+          /* ignore */
+        }
         state.quota = ctx.getQuota ? ctx.getQuota() : state.quota;
+        state.chatQuotaBlock = quotaBlockFromError(e.details);
         state.chatError = null;
         renderChatBody();
         return;
@@ -931,6 +943,7 @@ export async function renderPromptDetail(root, promptId, ctx) {
       } catch (_e2) {
         /* ignore */
       }
+      renderChatBody();
     } finally {
       state.chatSending = false;
     }
@@ -1187,6 +1200,7 @@ export async function renderPromptDetail(root, promptId, ctx) {
           raw_passthrough: values.raw_passthrough,
         });
         state.estimate = est;
+        state.genQuotaBlock = null;
         if (est && est.quota) state.quota = est.quota;
         state.estimateError = null;
         state.lastValues = values;
@@ -1205,11 +1219,12 @@ export async function renderPromptDetail(root, promptId, ctx) {
     }
 
     function currentQuotaBlock() {
+      const q = ctx.getQuota?.() || state.quota || null;
       const est = state.estimate && state.estimate.est_total_cny !== undefined ? state.estimate.est_total_cny : null;
-      if (state.genQuotaBlock) return state.genQuotaBlock;
-      const q = state.quota || ctx.getQuota?.() || null;
-      if (est === null) return quotaExceededInfo(q);
-      return quotaBlockForEstimate(q, est);
+      let computed = null;
+      if (q) computed = est === null ? quotaExceededInfo(q) : quotaBlockForEstimate(q, est);
+      // 服务端 409 details 仅作为刷新失败/竞态时的兜底回显；重新估算成功会清空
+      return computed || state.genQuotaBlock || null;
     }
 
     function renderQuotaInline() {
@@ -1233,7 +1248,7 @@ export async function renderPromptDetail(root, promptId, ctx) {
         estimateBox.appendChild(h("div", { class: "small muted" }, "点「估算」查看费用预估（dry-run ¥0）"));
       } else {
         const e = state.estimate;
-        const q = state.quota || e.quota || ctx.getQuota?.() || null;
+        const q = ctx.getQuota?.() || state.quota || e.quota || null;
         let qLine = "额度：未读取";
         if (q) {
           if (!q.enabled) {
@@ -1264,14 +1279,14 @@ export async function renderPromptDetail(root, promptId, ctx) {
       if (ctx.refreshQuota) await ctx.refreshQuota();
       state.quota = ctx.getQuota ? ctx.getQuota() : state.quota;
       state.genQuotaBlock = null;
-      const pre = quotaBlockForEstimate(state.quota, est.est_total_cny);
+      const qNow = ctx.getQuota?.() || state.quota || null;
+      const pre = quotaBlockForEstimate(qNow, est.est_total_cny);
       if (pre) {
-        state.genQuotaBlock = pre;
         renderEstimate();
         return;
       }
       const values = state.lastValues || readForm();
-      const q = state.quota || est.quota || null;
+      const q = qNow || est.quota || null;
       let qText = "限额未开启（仅统计用量）";
       if (q && q.enabled) {
         const parts = [];
@@ -1320,7 +1335,8 @@ export async function renderPromptDetail(root, promptId, ctx) {
                 if (ctx.refreshQuota) await ctx.refreshQuota();
                 state.quota = ctx.getQuota ? ctx.getQuota() : state.quota;
                 renderEstimate();
-                return false;
+                // 关闭弹窗，让主界面内联拦截提示（已用/额度 + 去调整额度）可见
+                return true;
               }
               toast(fmtErr(e), "error");
               return false;
@@ -1337,6 +1353,7 @@ export async function renderPromptDetail(root, promptId, ctx) {
           state.selectedModelKey = e.target.value;
           state.estimate = null;
           state.estimateError = null;
+          state.genQuotaBlock = null;
           renderGenForm();
         },
       },

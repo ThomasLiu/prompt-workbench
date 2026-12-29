@@ -49,32 +49,43 @@ export function fmtYuan(v) {
   return "¥" + n.toFixed(2);
 }
 
-// 限额预检辅助（与服务端 blocked_quota 口径一致：已用 + 预估 > 上限）
+// 限额预检辅助（与服务端 blocked_quota 口径一致：已用达到上限，或 est>0 时 已用+预估 > 上限；含在途预占）
+function _num(v, fallback = 0) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+
 export function quotaBlockForEstimate(quota, estTotal) {
   if (!quota || !quota.enabled) return null;
-  const est = Number(estTotal || 0);
-  if (quota.daily_cny !== null && quota.daily_cny !== undefined) {
-    const used = Number(quota.today_used_cny || 0);
-    if (used + est > Number(quota.daily_cny) + 1e-9) {
-      return { scope: "daily", title: "今日额度已用完", used, cap: Number(quota.daily_cny), estimated: est };
-    }
+  let est = Number(estTotal);
+  if (!Number.isFinite(est) || est < 0) est = 0;
+  const pending = _num(quota.pending_cny, 0);
+  function check(cap, baseUsed) {
+    if (cap === null || cap === undefined) return null;
+    const c = Number(cap);
+    const used = _num(baseUsed, 0) + pending;
+    if (used >= c - 1e-9 || (est > 0 && used + est > c + 1e-9)) return { used, cap: c };
+    return null;
   }
-  if (quota.total_cny !== null && quota.total_cny !== undefined) {
-    const used = Number(quota.total_used_cny || 0);
-    if (used + est > Number(quota.total_cny) + 1e-9) {
-      return { scope: "total", title: "总额度已用完", used, cap: Number(quota.total_cny), estimated: est };
-    }
-  }
+  const d = check(quota.daily_cny, quota.today_used_cny);
+  if (d) return { scope: "daily", title: "今日额度已用完", used: d.used, cap: d.cap, estimated: est, pending };
+  const t = check(quota.total_cny, quota.total_used_cny);
+  if (t) return { scope: "total", title: "总额度已用完", used: t.used, cap: t.cap, estimated: est, pending };
   return null;
 }
 
 export function quotaExceededInfo(quota) {
   if (!quota || !quota.enabled) return null;
-  if (quota.today_exceeded && quota.daily_cny !== null && quota.daily_cny !== undefined) {
-    return { scope: "daily", title: "今日额度已用完", used: Number(quota.today_used_cny || 0), cap: Number(quota.daily_cny) };
+  const pending = _num(quota.pending_cny, 0);
+  const dailyCap = quota.daily_cny;
+  const todayUsed = _num(quota.today_used_cny, 0) + pending;
+  if (dailyCap !== null && dailyCap !== undefined && (todayUsed >= Number(dailyCap) - 1e-9 || quota.today_exceeded)) {
+    return { scope: "daily", title: "今日额度已用完", used: todayUsed, cap: Number(dailyCap), pending };
   }
-  if (quota.total_exceeded && quota.total_cny !== null && quota.total_cny !== undefined) {
-    return { scope: "total", title: "总额度已用完", used: Number(quota.total_used_cny || 0), cap: Number(quota.total_cny) };
+  const totalCap = quota.total_cny;
+  const totalUsed = _num(quota.total_used_cny, 0) + pending;
+  if (totalCap !== null && totalCap !== undefined && (totalUsed >= Number(totalCap) - 1e-9 || quota.total_exceeded)) {
+    return { scope: "total", title: "总额度已用完", used: totalUsed, cap: Number(totalCap), pending };
   }
   return null;
 }
@@ -87,16 +98,18 @@ export function quotaBlockFromError(details) {
     title: scope === "daily" ? "今日额度已用完" : "总额度已用完",
     used: Number(details.used || 0),
     cap: Number(details.cap || 0),
+    pending: Number(details.pending_cny || 0),
     estimated: details.estimated_cny !== null && details.estimated_cny !== undefined ? Number(details.estimated_cny) : null,
   };
 }
 
 export function inlineQuotaAlert(info, onGoQuota) {
+  const pendingNote = info.pending ? `（含在途预占 ${fmtYuan(info.pending)}）` : "";
   return h(
     "div",
     { class: "inline-alert", role: "alert" },
     h("div", { style: { fontWeight: 600 } }, info.title),
-    h("div", {}, `已用 ${fmtYuan(info.used)} / 额度 ${fmtYuan(info.cap)}。这次没有提交，也没有扣费。`),
+    h("div", {}, `已用 ${fmtYuan(info.used)}${pendingNote} / 额度 ${fmtYuan(info.cap)}。这次没有提交，也没有扣费。`),
     h("div", { class: "row" }, h("button", { class: "small", type: "button", onClick: onGoQuota }, "去调整额度 →"))
   );
 }

@@ -53,9 +53,9 @@ uv pip install --python .venv/bin/python -r requirements.txt
 
 - **写入方式**：系统配置 → 模型管理 → 模型卡片「填写密钥 / 更换密钥 / 清除密钥」；或接口 `PUT /api/models/{key}/secret`（body `{"value": "..."}`，可选 `secret_name`）/ `DELETE /api/models/{key}/secret`。
 - **secret 名**：文本模型默认派生为 `MODEL_<KEY>_API_KEY`（`key` 转大写、非字母数字转下划线）；`backend_config.secret_name` 可显式指定；`http_json`/`comfyui` 直接使用模板里的 `{{secret:NAME}}` 名称。
-- **不回显**：任何接口响应只返回 `secret_configured`（布尔）与 `masked_tail`（至多末 4 位尾号，另行保存，不从前端可读处推导）；日志、审计（`detail_json` 只记 `model_key`/`secret_name`）、导出（export）、界面都不出现明文或尾号之外的片段。保存时校验空值/空白/过短/超长（>512）/控制字符/引号等非法字符。
-- **存储**：`workbench/secrets.py` 定义可替换的 `SecretBackend` 接口（`get/set/delete/status/all_values`），业务代码只调接口。默认实现 `FileSecretBackend`：值写入 `$WB_HOME/secrets.env`（0600、属主校验、非符号链接、原子写），尾号等元数据单独存 `$WB_HOME/secret-meta.json`（0600）；读取顺序 secrets.env → macOS Keychain（`prompt-workbench-<name>`）→ 进程环境变量（仅 `WB_ALLOW_ENV_KEYS=1`）。测试可用 `InMemorySecretBackend` 注入。
-- **待 item 397 调研结论再定的部分**：密钥最终存放位置（.env 文件 / 钥匙串 / 单独表）、是否加密、脱敏字段与密钥元数据表的最终表结构；当前实现已收拢在 `SecretBackend` 接口与独立的 `secret-meta.json`，后续替换后端/表结构不影响业务代码（`model_configs` 不存任何密钥值）。
+- **不回显**：密钥接口只返回 `configured`（布尔）与 `masked_tail`；模型对象对应字段为 `secret_configured` 与 `masked_tail`（≥12 位显示末 4 位，8–11 位显示末 2 位，4–7 位不显示尾号；尾号另行保存，不从前端可读处推导）；日志、审计（`detail_json` 只记 `model_key`/`secret_name`）、导出（export）、界面都不出现明文或尾号之外的片段。保存时校验空值/空白/过短/超长（>512）/控制字符/引号等非法字符。
+- **存储**：`workbench/secrets.py` 定义可替换的 `SecretBackend` 接口（`get/set/delete/status/all_values`），业务代码只调接口。默认实现 `FileSecretBackend`：值写入 `$WB_HOME/secrets.env`（0600、属主校验、非符号链接、原子写），尾号等元数据单独存 `$WB_HOME/secret-meta.json`（0600）；读取顺序 secrets.env → macOS Keychain（`prompt-workbench-<name>`）→ 进程环境变量（仅 `WB_ALLOW_ENV_KEYS=1`）。若 `secrets.env` 已存在但不可信（符号链接/属主不符/权限含 group/other 位/无法读取），保存任一密钥会拒绝覆盖并返回 409 `secret_store_untrusted`（中文提示修复权限为 0600 与属主），不会丢失既有密钥。测试可用 `InMemorySecretBackend` 注入。
+- **待后续调研结论再定的部分**：密钥最终存放位置（.env 文件 / 钥匙串 / 单独表）、是否加密、脱敏字段与密钥元数据表的最终表结构；当前实现已收拢在 `SecretBackend` 接口与独立的 `secret-meta.json`，后续替换后端/表结构不影响业务代码（`model_configs` 不存任何密钥值）。
 - **`paid_imagegen` 可选后端**：其凭据由外部脚本自行管理，不使用工作台密钥（对其调用密钥接口返回 422 `secret_not_supported`）。
 - 不再读取 `config.json` 的 `llm`/`vlm`、`ANTHROPIC_AUTH_TOKEN`、百炼 `DASHSCOPE_API_KEY` 作为固定通道；任何模型都可以使用工作台密钥里的任意名称（例如给 `openai_compat` 模型设 `secret_name: "DASHSCOPE_API_KEY"` 即可复用旧密钥文件里的值）。
 
@@ -83,11 +83,11 @@ uv pip install --python .venv/bin/python -r requirements.txt
 
 ### 2.4 工作台自有额度与用量账本（与旧付费守卫解耦）
 
-- 配置存 `app_settings.quota = {enabled, daily_cny, total_cny}`（默认 `enabled=false`、两项上限 `null` = 不设上限）。接口：`GET /api/system/quota`、`PUT /api/system/quota`（校验：`enabled` 布尔、上限为非负有限数字/`null`，拒绝负数/非数字/布尔/超大值 422 `quota_invalid`）。
-- **用量口径（展示、限额判断、报表共用同一套聚合）**：只统计工作台自己的记录——`generations.total_cost_cny` + `chat_messages.cost_cny` + `img2prompt_runs.cost_cny`；「今日」按本机本地日期（`+08:00` 时间戳日期前缀），「累计」为全部；按类型返回 `generation` / `chat_rewrite` / `img2prompt`。
+- 配置存 `app_settings.quota = {enabled, daily_cny, total_cny}`（默认 `enabled=false`、两项上限 `null` = 不设上限）。接口：`GET /api/system/quota`、`PUT /api/system/quota`（校验：`enabled` 布尔、上限为大于 0 的有限数字或 `null`，拒绝 0/负数/非数字/布尔/超大值 422 `quota_invalid`）。
+- **用量口径（展示、限额判断、报表共用同一套聚合）**：只统计工作台自己的记录——`generations.total_cost_cny` + `chat_messages.cost_cny` + `img2prompt_runs.cost_cny`；「今日」按本机本地日期（`+08:00` 时间戳日期前缀），「累计」为全部；按类型返回 `generation` / `chat_rewrite` / `img2prompt`（`usage` 为已记账用量，响应另含 `pending_cny` 在途预占）。
 - **限额执行（`enabled=true` 时）**：
-  - 生成提交前：用 `今日已用 + 预估` / `累计已用 + 预估` 与日/总额度比较，超过即 409 `blocked_quota`（`details.scope = daily|total`，附 `used`/`cap`/`estimated_cny`），不建批次、不调用后端；
-  - 对话改写与反推提示词创建前：当日/累计已用达到上限即 409 `blocked_quota`（`scope`/`used`/`cap`），不落消息/不建 run、不发网络请求；
+  - 生成提交前：以「已记账已用 + 在途预占」为基数再叠加本次预估——队列中/运行中的生成批次按 `max(est_cost_cny - total_cost_cny, 0)` 计入 `pending_cny`；若已用达到上限，或 `预估 > 0 且 已用 + 预估 > 上限`（含负/零估价仍按已用达到上限拦截），返回 409 `blocked_quota`（`details.scope = daily|total`，附 `used`/`recorded_used`/`pending_cny`/`cap`/`estimated_cny`），不建批次、不调用后端；
+  - 对话改写与反推提示词创建前：当日/累计（已用 + 在途预占）达到上限即 409 `blocked_quota`（`scope`/`used`/`cap`），不落消息/不建 run、不发网络请求；
   - `enabled=false`：只统计展示、不拦截。
 - **旧硬编码限额统一收口**：`aux_daily_cap_cny` 已移除且不生效；`http_json` 的 `backend_config.daily_cap_cny`/`total_cap_cny`/`single_max_cny` 仍可按非负数或 `null` 保存（兼容旧配置），但默认不设限、也不参与拦截（统一以「系统配置 → 额度与用量」为唯一限额来源）。
 - **解耦**：`submit_generation` 预检不再调用 `paid.snapshot()`/`paid.estimate()` 的预算/白名单/硬停/审批判断；`paid_imagegen` 仅用于生图估价 dry-run 与执行。`/api/system/paid-status` 与 `POST /api/system/kill` 保留为可选付费后端诊断/控制（响应带 `diagnostic_only: true`），不参与工作台限额、底部栏与提交预检；`/api/reports/spend` 改为工作台自有账本（`quota` + `workbench_usage`）。
@@ -116,7 +116,7 @@ uv pip install --python .venv/bin/python -r requirements.txt
 - `--host 0.0.0.0 --token <T>` 或绑定非回环地址时，Host 校验改为放行任意 Host（由 token 作为访问闸门，便于用局域网 IP 访问）；回环绑定仍严格校验。需要在回环绑定下额外允许某 Host 名时，在 `$WB_HOME/config.json` 配 `"extra_allowed_hosts": ["myhost.local:8765"]`。
 - 所有响应带 `Content-Security-Policy: default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'`、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`。
 - 文件读回只走 DB 的 `rel_path` + `realpath` 必须在 WB_HOME 内（拒绝 `..`/绝对路径/符号链接逃逸）；上传/产物文件名由 sha256 生成，不使用客户端文件名作路径；拒绝 SVG。
-- 密钥：写入走 `SecretBackend` 接口；`secrets.env` / `secret-meta.json` 0600、属主校验、非符号链接、原子写；接口只返回 `secret_configured` + 至多末 4 位 `masked_tail`；日志统一脱敏（secret 原值、`Bearer …`、`sk-…`、`key=/token=/password=`、URL query、长随机串）并截断；审计 `detail_json` 只放 id/金额/名称/配置键（密钥事件只记 `model_key` + `secret_name`）。
+- 密钥：写入走 `SecretBackend` 接口；`secrets.env` / `secret-meta.json` 0600、属主校验、非符号链接、原子写，文件不可信时拒绝覆盖（409 `secret_store_untrusted`）；密钥接口只返回 `configured` + `masked_tail`（模型对象为 `secret_configured` + `masked_tail`，≥12 位末 4 位 / 8–11 位末 2 位 / 更短不显示）；日志统一脱敏（secret 原值、`Bearer …`、`sk-…`、`key=/token=/password=`、URL query、长随机串）并截断；审计 `detail_json` 只放 id/金额/名称/配置键（密钥事件只记 `model_key` + `secret_name`）。
 - 日志只写方法/路径/状态码/耗时/队列元数据（call_id/退出码）；**不写 prompt 正文、negative、消息原文、图片 base64、密钥/Authorization**。
 - 上传校验：仅 `image/png|jpeg|webp`、≤10MB、扩展名与魔数一致；去重（同 sha256 复用）；存储 0600。
 - 提交前拦截（409）：工作台自有额度超限 `blocked_quota`（含 `scope`/`used`/`cap`）；`client_token` 幂等（重复 409 `duplicate_submit` 带 `generation_id`）；`paid_imagegen` 只读说明项不可执行（409 `model_not_executable`）；模型停用（409 `model_disabled`）；缺少密钥（409 `model_secret_missing`）；能力不相容（422 `capability_mismatch`）。
@@ -236,14 +236,14 @@ uv pip install --python .venv/bin/python -r requirements.txt
 - 测试文件：
   - `tests/test_m1_prompts.py`：提示词库、不可变版本、分支、回滚、diff、搜索/标签/归档、审计
   - `tests/test_m2_models.py`：模型配置（种子/校验/脱敏/http_json 新模型不改代码/raw_passthrough）+ 可选后端诊断代理缓存
-  - `tests/test_m2_generations.py`：生成链路（fan-out N、产物/sha/费用、退出码映射、幂等、重启恢复、估价与工作台额度拦截、解耦断言、取消/重试）
+  - `tests/test_m2_generations.py`：生成链路（fan-out N、产物/sha/费用、退出码映射、幂等、重启恢复、估价、生成日/总额度拦截与边界/在途预占、解耦断言、取消/重试）
   - `tests/test_m3_chat.py`：对话改写（mock LLM，模型来自工作台配置）— 候选/adopt/旧版本不变、非法 JSON 重试、不可用/超时、无模型/无密钥零请求、额度拦截
   - `tests/test_m4_img2prompt.py`：上传校验/魔数/去重 + 反推（mock VLM，模型来自工作台配置）run 流转、adopt、缺 key/超时/重试、额度拦截、同意声明
   - `tests/test_m5_security.py`：Host/Origin/X-WB-Request/CSP、路径穿越、日志/脱敏、token 模式、密钥文件权限/符号链接/环境变量回退、禁外网守卫
   - `tests/test_m5_maintenance.py`：gc/export/CLI、comfyui 占位接口与假适配器/端到端、模型连通测试
   - `tests/test_m5_e2e_smoke.py`：离线全链路冒烟（建 v1 → 存 v2 → diff → fake 生成 4 张 → 回滚 → 上传 → mock 反推 → adopt）
   - `tests/test_fix_round1.py`：回归测试（exit 17 超时→uncertain 及若干安全/一致性加固）
-  - `tests/test_m405_system_config.py`：事项 405 — 模型能力声明与后端相容校验、能力指派与解析/按次指定、密钥设置/清除/不回显/审计/导出、可替换 `SecretBackend`、用量聚合与额度状态、生成/对话/反推限额拦截、无模型/无密钥零网络请求、旧付费守卫解耦断言、新种类连通测试
+  - `tests/test_m405_system_config.py`：模型能力声明与后端相容校验、能力指派与解析/按次指定（含改能力/改 kind 后 `incompatible`）、密钥设置/清除/不回显/校验/不可信文件拒绝覆盖/审计/导出、可替换 `SecretBackend`、用量聚合与额度状态、额度边界/负估价/在途预占、对话/反推限额拦截、无模型/无密钥零网络请求、旧付费守卫解耦断言、新种类连通与 `last_test`、生成按能力解析、v1→002 迁移升级
 - 测试不会调用真实 `imagegen.py`（测试配置中的脚本路径指向 `tests/fake_imagegen.py`）。
 
 ## 8. 边界与不做的事
@@ -253,8 +253,10 @@ uv pip install --python .venv/bin/python -r requirements.txt
 - 产物只落 `$WB_HOME/outputs/`，由用户手动下载/另存；不自动写入其它目录。
 - 不做训练/LoRA/ControlNet 画布/局部重绘编辑器/视频/语音/排版/发布/GPU 推理/自动拉起 ComfyUI/团队审批流；不做多用户/登录系统。
 - 已知取舍/待定：
-  - 密钥存放位置（.env/钥匙串/单独表）、是否加密、脱敏字段与最终表结构待 item 397 调研结论再定；当前实现已隔离在 `workbench/secrets.py` 的 `SecretBackend` 接口与 `secret-meta.json`，模型配置表不存密钥值。
+  - 密钥存放位置（.env/钥匙串/单独表）、是否加密、脱敏字段与最终表结构待后续调研结论再定；当前实现已隔离在 `workbench/secrets.py` 的 `SecretBackend` 接口与 `secret-meta.json`，模型配置表不存密钥值。
+  - 不提供 `DELETE /api/models/{key}` 路由：当前不支持删除模型（可停用模型；能力指派/历史批次仍保留引用）。
   - 旧模型级限额字段（`daily_cap_cny`/`total_cap_cny`/`single_max_cny`）与 `aux_daily_cap_cny` 不再生效；只在「系统配置 → 额度与用量」配置唯一限额。
+  - 额度拦截口径：生成按 `queued/running` 批次 `max(est_cost_cny - total_cost_cny, 0)` 计入在途预占，消除连续提交同一估价的整批超额窗口；`img2prompt` 异步 run 创建前已按已用（+在途）≥上限拦截、但其运行耗时短且无预估价字段，不另占额度；并发对话在请求期间（同步调用）也不占在途额度，极端并发下有单次超额小窗口（单用户本机可接受）。
   - 模型级 `capabilities.max_n` 仍按 1–10 校验；文本模型 `max_n` 恒为 1。
   - `/api/docs`、`/api/redoc` 关闭（`GET /api/openapi.json` 可用）；`http_json` 按张 fan-out（单次请求体 `{{param.n}}` 恒为 1）；`raw_passthrough` 仅 `http_json` 且 schema 允许时生效，保留字段（model/prompt/positive/negative/input/messages/image/images）覆盖 → 422；`POST /cancel` 只取消 `queued` item，运行中的 item 跑完后按实际结果落终态；`not_before` 使用带微秒的 ISO-8601（`+08:00`）；上传同 sha256 去重保留首次 `purpose`；`paid_imagegen` 新建/编辑仅允许 `provider=auto`，种子 `seedream-readonly` 为停用只读说明项；`estimate` 同时给出 `unit_cost_cny`/`est_total_cny` 与别名 `est_cost`，并返回 `quota`/`quota_block`；模型配置 `backend_config` 返回时对非占位符的敏感头/疑似明文密钥打码。
 

@@ -197,7 +197,7 @@ if (quotaActionEl) {
   quotaActionEl.addEventListener("click", () => {
     const kind = quotaActionEl.dataset.kind;
     if (kind === "config") navigate("#/config?tab=status");
-    else navigate("#/config?tab=quota");
+    else navigate("#/config?tab=quota&focus=quota-heading");
   });
 }
 

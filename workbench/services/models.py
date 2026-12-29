@@ -11,7 +11,7 @@ from typing import Any
 
 from ..api.errors import ApiError, conflict, not_found, unprocessable
 from ..db import tx
-from ..secrets import SECRET_NAME_RE, SecretValidationError
+from ..secrets import SECRET_NAME_RE, SecretStoreError, SecretValidationError
 from ..util import now_iso
 from .audit import audit_event
 
@@ -762,6 +762,8 @@ def set_model_secret(
         st = settings.secrets.set(target, value)
     except SecretValidationError as e:
         raise unprocessable("secret_invalid", str(e), {"model_key": key, "secret_name": target})
+    except SecretStoreError as e:
+        raise conflict("secret_store_untrusted", str(e), {"model_key": key, "secret_name": target})
     with tx(conn):
         audit_event(
             conn,

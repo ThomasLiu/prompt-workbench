@@ -438,6 +438,8 @@ def test_secret_lifecycle_no_echo_audit_log_export(client, wb, mock_http):
         rb = client.put("/api/models/sec-model/secret", json={"value": bad})
         assert rb.status_code == 422, (bad[:10], rb.text)
         assert rb.json()["error"]["code"] == "secret_invalid", bad[:10]
+        if bad.strip():
+            assert bad not in rb.text  # 错误响应不回显提交的密钥内容
     # 错误的 secret_name
     rbn = client.put("/api/models/sec-model/secret", json={"value": "another-secret-1234", "secret_name": "OTHER_KEY"})
     assert rbn.status_code == 422 and rbn.json()["error"]["code"] == "secret_name_invalid"
@@ -864,3 +866,268 @@ def test_migration_002_preserves_existing_data_and_foreign_keys(tmp_path, monkey
         assert conn.execute("SELECT model_key FROM capability_models WHERE capability='img2prompt'").fetchone()[0] == "new-openai"
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------- 评审 P2/P3 回归（2026-12-29 第 1 轮修复）
+def test_secrets_untrusted_file_not_overwritten(wb):
+    import os
+
+    with wb.client() as c:
+        assert c.post("/api/models", json=_openai_payload(key="untrust-m1", base_url="http://127.0.0.1:9/v1")).status_code == 201
+        assert c.post("/api/models", json=_openai_payload(key="untrust-m2", base_url="http://127.0.0.1:9/v1")).status_code == 201
+        p = wb.home / "secrets.env"
+        original = "A_KEY=aaaaaaaaaaaa\nB_KEY=bbbbbbbbbbbb\n"
+        p.write_text(original, encoding="utf-8")
+        os.chmod(str(p), 0o644)
+        # 权限过宽：拒绝覆盖，不按空文件重写，原内容/权限不变
+        r = c.put("/api/models/untrust-m1/secret", json={"value": "new-secret-value-1234"})
+        assert r.status_code == 409, r.text
+        err = r.json()["error"]
+        assert err["code"] == "secret_store_untrusted"
+        assert "权限" in err["message"] and "0600" in err["message"]
+        assert p.read_text(encoding="utf-8") == original
+        assert (p.stat().st_mode & 0o777) == 0o644
+        assert "new-secret-value-1234" not in r.text
+        # 修复为 0600 后正常保存，且保留其它 key 的行为不变
+        os.chmod(str(p), 0o600)
+        r2 = c.put("/api/models/untrust-m1/secret", json={"value": "new-secret-value-1234"})
+        assert r2.status_code == 200, r2.text
+        text = p.read_text(encoding="utf-8")
+        assert "A_KEY=aaaaaaaaaaaa" in text and "B_KEY=bbbbbbbbbbbb" in text
+        assert "MODEL_UNTRUST_M1_API_KEY=new-secret-value-1234" in text
+        assert "new-secret-value-1234" not in r2.text
+
+        # 符号链接：拒绝写入，保持符号链接与目标文件内容不变
+        real = wb.tmp / "real-secrets-target.env"
+        real_content = "C_KEY=cccccccccccc\n"
+        real.write_text(real_content, encoding="utf-8")
+        os.chmod(str(real), 0o600)
+        p.unlink()
+        os.symlink(str(real), str(p))
+        r3 = c.put("/api/models/untrust-m2/secret", json={"value": "another-secret-5678"})
+        assert r3.status_code == 409, r3.text
+        assert r3.json()["error"]["code"] == "secret_store_untrusted"
+        assert "符号链接" in r3.json()["error"]["message"]
+        assert p.is_symlink()
+        assert real.read_text(encoding="utf-8") == real_content
+        assert c.get("/api/models/untrust-m2").json()["secret_configured"] is False
+
+
+def test_secret_masked_tail_thresholds(client):
+    assert client.post("/api/models", json=_openai_payload(key="tail-model", base_url="http://127.0.0.1:9/v1")).status_code == 201
+    cases = [
+        ("abcd", None),  # 4 位：不显示尾号
+        ("abcdefg", None),  # 7 位：不显示尾号
+        ("abcdefgh", "gh"),  # 8 位：只显示末 2 位（不暴露末 4 位）
+        ("abcdefghijk", "jk"),  # 11 位：末 2 位
+        ("abcdefghijkl", "ijkl"),  # 12 位：末 4 位
+        ("abcdefghijklmnop", "mnop"),
+    ]
+    for value, expected in cases:
+        r = client.put("/api/models/tail-model/secret", json={"value": value})
+        assert r.status_code == 200, (value, r.text)
+        j = r.json()
+        assert j["configured"] is True
+        assert j["masked_tail"] == expected, (value, j)
+        assert value not in r.text
+        m = client.get("/api/models/tail-model").json()
+        assert m["secret_configured"] is True and m["masked_tail"] == expected
+
+
+def test_assigned_model_capability_and_kind_change_reports_incompatible(client, mock_http):
+    payload = _openai_payload(key="cap-x", base_url=mock_http.url + "/v1", caps={"img2prompt": True, "chat_rewrite": False})
+    assert client.post("/api/models", json=payload).status_code == 201
+    assert client.put("/api/models/cap-x/secret", json={"value": "cap-x-secret-1234"}).status_code == 200
+    assert client.put("/api/capabilities/img2prompt", json={"model_key": "cap-x"}).status_code == 200
+    up = client.post("/api/uploads", files={"file": ("a.png", PNG, "image/png")}, data={"purpose": "img2prompt"}).json()
+
+    # 1) 改能力：不再声明 img2prompt（改成 chat_rewrite，仍满足 openai_compat 能力非空）
+    r = client.put("/api/models/cap-x", json={"capabilities": {"chat_rewrite": True, "img2prompt": False}})
+    assert r.status_code == 200, r.text
+    row = [x for x in client.get("/api/capabilities").json()["capabilities"] if x["capability"] == "img2prompt"][0]
+    assert row["status"] == "incompatible"
+    assert row["effective_model_key"] is None and row["options"] == []
+    assert row["warning"] and "不再支持" in row["warning"] and "反推提示词" in row["warning"]
+    blocked = client.post("/api/img2prompt", json={"upload_id": up["upload_id"], "style": "zh_natural"})
+    assert blocked.status_code == 409
+    err = blocked.json()["error"]
+    assert err["code"] == "model_unavailable"
+    assert "不再支持" in err["message"] and "重新选择" in err["message"]
+    assert mock_http.requests == []
+    assert client.get("/api/img2prompt/history").json() == []
+
+    # 2) 恢复 img2prompt 能力 → 重新 assigned
+    r2 = client.put(
+        "/api/models/cap-x",
+        json={"capabilities": {"chat_rewrite": False, "img2prompt": True, "modes": []}},
+    )
+    assert r2.status_code == 200, r2.text
+    row2 = [x for x in client.get("/api/capabilities").json()["capabilities"] if x["capability"] == "img2prompt"][0]
+    assert row2["status"] == "assigned" and row2["effective_model_key"] == "cap-x"
+
+    # 3) 改 kind 为 anthropic_proxy（仅支持 chat_rewrite）→ 再次 incompatible + 409
+    r3 = client.put(
+        "/api/models/cap-x",
+        json={"backend_kind": "anthropic_proxy", "capabilities": {"chat_rewrite": True, "img2prompt": False}},
+    )
+    assert r3.status_code == 200, r3.text
+    assert r3.json()["backend_kind"] == "anthropic_proxy"
+    row3 = [x for x in client.get("/api/capabilities").json()["capabilities"] if x["capability"] == "img2prompt"][0]
+    assert row3["status"] == "incompatible"
+    blocked2 = client.post("/api/img2prompt", json={"upload_id": up["upload_id"], "style": "zh_natural"})
+    assert blocked2.status_code == 409 and blocked2.json()["error"]["code"] == "model_unavailable"
+    assert mock_http.requests == []
+    assert client.get("/api/img2prompt/history").json() == []
+
+
+def test_quota_boundary_zero_negative_estimate_and_pending(wb, mock_http):
+    png = make_png(6, 6)
+    mock_http.route(
+        "/generate",
+        lambda req: (200, {"Content-Type": "application/json"}, {"data": [{"b64_json": base64.b64encode(png).decode()}]}),
+    )
+    # ---- 在途预占（worker 关闭：批次停留在 queued）----
+    with wb.client(start_worker=False) as c0:
+        p_fee = _http_img_payload(key="fee-http", url=mock_http.url + "/generate")
+        assert c0.post("/api/models", json=p_fee).status_code == 201
+        assert c0.put("/api/models/fee-http/secret", json={"value": "fee-secret-1234"}).status_code == 200
+        p_zero = _http_img_payload(key="zero-http", url=mock_http.url + "/generate")
+        p_zero["backend_config"]["pricing"] = {"unit_cny": 0}
+        assert c0.post("/api/models", json=p_zero).status_code == 201
+        assert c0.put("/api/models/zero-http/secret", json={"value": "zero-secret-1234"}).status_code == 200
+        pid = _prompt(c0)
+        assert c0.put("/api/system/quota", json={"enabled": True, "daily_cny": 0.08, "total_cny": None}).status_code == 200
+        first = c0.post(
+            "/api/generations",
+            json={"prompt_id": pid, "model_key": "fee-http", "n": 1, "params": {"size": "1K"}, "client_token": "pend-1"},
+        )
+        assert first.status_code == 202, first.text
+        gid1 = first.json()["generation_id"]
+        st = c0.get("/api/system/quota").json()
+        assert st["pending_cny"] == pytest.approx(0.05, abs=1e-6)
+        # 第二单：已用(0)+在途预占(0.05)+本次预估(0.05) > 0.08 → 拦截
+        second = c0.post(
+            "/api/generations",
+            json={"prompt_id": pid, "model_key": "fee-http", "n": 1, "params": {"size": "1K"}, "client_token": "pend-2"},
+        )
+        assert second.status_code == 409
+        err = second.json()["error"]
+        assert err["code"] == "blocked_quota"
+        assert err["details"]["scope"] == "daily"
+        assert err["details"]["pending_cny"] == pytest.approx(0.05, abs=1e-6)
+        assert err["details"]["recorded_used"] == 0
+        assert err["details"]["used"] == pytest.approx(0.05, abs=1e-6)
+        assert "在途预占" in err["message"]
+        # 上限降到 0.05：在途预占已占满，零估价模型也被拦（已用达到上限）
+        assert c0.put("/api/system/quota", json={"enabled": True, "daily_cny": 0.05, "total_cny": None}).status_code == 200
+        zero_sub = c0.post(
+            "/api/generations",
+            json={"prompt_id": pid, "model_key": "zero-http", "n": 1, "params": {"size": "1K"}, "client_token": "pend-zero"},
+        )
+        assert zero_sub.status_code == 409 and zero_sub.json()["error"]["code"] == "blocked_quota"
+        # 取消排队批次 → 在途预占清零
+        assert c0.post("/api/generations/%d/cancel" % gid1).status_code == 200
+        assert c0.get("/api/system/quota").json()["pending_cny"] == 0
+
+    # ---- 已记账边界 / 零与负估价 / est>0 边界 ----
+    with wb.client() as c:
+        p_neg = _http_img_payload(key="neg-http", url=mock_http.url + "/generate")
+        p_neg["backend_config"]["pricing"] = {"unit_cny": -5}
+        assert c.post("/api/models", json=p_neg).status_code == 201
+        assert c.put("/api/models/neg-http/secret", json={"value": "neg-secret-1234"}).status_code == 200
+        pid = _prompt(c)
+        # 负估价被钳到 0
+        est_neg = c.post("/api/generations/estimate", json={"prompt_id": pid, "model_key": "neg-http", "n": 1, "params": {"size": "1K"}})
+        assert est_neg.status_code == 200, est_neg.text
+        assert est_neg.json()["unit_cost_cny"] == 0.0 and est_neg.json()["est_total_cny"] == 0.0
+        assert c.put("/api/system/quota", json={"enabled": True, "daily_cny": 0.20, "total_cny": None}).status_code == 200
+        # 先完成 fee n=2 → 已记账 0.10
+        r = c.post(
+            "/api/generations",
+            json={"prompt_id": pid, "model_key": "fee-http", "n": 2, "params": {"size": "1K"}, "client_token": "bnd-1"},
+        )
+        assert r.status_code == 202, r.text
+        g = wait_for_generation(c, r.json()["generation_id"])
+        assert g["status"] == "succeeded" and g["total_cost_cny"] == pytest.approx(0.10, abs=1e-6)
+        # est>0 边界：0.10+0.05<=0.20 放行；0.15+0.05==0.20 仍放行（仅严格大于才拦）
+        r2 = c.post(
+            "/api/generations",
+            json={"prompt_id": pid, "model_key": "fee-http", "n": 1, "params": {"size": "1K"}, "client_token": "bnd-2"},
+        )
+        assert r2.status_code == 202, r2.text
+        assert wait_for_generation(c, r2.json()["generation_id"])["total_cost_cny"] == pytest.approx(0.05, abs=1e-6)
+        r3 = c.post(
+            "/api/generations",
+            json={"prompt_id": pid, "model_key": "fee-http", "n": 1, "params": {"size": "1K"}, "client_token": "bnd-3"},
+        )
+        assert r3.status_code == 202, r3.text
+        assert wait_for_generation(c, r3.json()["generation_id"])["total_cost_cny"] == pytest.approx(0.05, abs=1e-6)
+        st = c.get("/api/system/quota").json()
+        assert st["today_used_cny"] == pytest.approx(0.20, abs=1e-6)
+        # 已用恰好等于上限：est>0 被拦
+        r4 = c.post(
+            "/api/generations",
+            json={"prompt_id": pid, "model_key": "fee-http", "n": 1, "params": {"size": "1K"}, "client_token": "bnd-4"},
+        )
+        assert r4.status_code == 409 and r4.json()["error"]["code"] == "blocked_quota"
+        # 已用恰好等于上限：est=0（零单价模型）也被拦
+        r5 = c.post(
+            "/api/generations",
+            json={"prompt_id": pid, "model_key": "zero-http", "n": 1, "params": {"size": "1K"}, "client_token": "bnd-5"},
+        )
+        assert r5.status_code == 409
+        e5 = r5.json()["error"]
+        assert e5["code"] == "blocked_quota" and e5["details"]["scope"] == "daily"
+        assert e5["details"]["used"] == pytest.approx(0.20, abs=1e-6) and e5["details"]["cap"] == 0.20
+        # 负估价被钳到 0 后同样被拦（不会以负估价放行）
+        r6 = c.post(
+            "/api/generations",
+            json={"prompt_id": pid, "model_key": "neg-http", "n": 1, "params": {"size": "1K"}, "client_token": "bnd-6"},
+        )
+        assert r6.status_code == 409 and r6.json()["error"]["code"] == "blocked_quota"
+        # 预估接口同样返回 quota_block（est=0 且已用==上限）
+        est_zero = c.post("/api/generations/estimate", json={"prompt_id": pid, "model_key": "zero-http", "n": 1, "params": {"size": "1K"}})
+        assert est_zero.status_code == 200
+        assert est_zero.json()["quota_block"]["scope"] == "daily"
+
+
+def test_generation_capability_resolution_uses_default_params_mode(client, mock_http):
+    png = make_png(5, 5)
+    mock_http.route(
+        "/generate",
+        lambda req: (200, {"Content-Type": "application/json"}, {"data": [{"b64_json": base64.b64encode(png).decode()}]}),
+    )
+    p = _http_img_payload(key="edit-only", url=mock_http.url + "/generate")
+    p["capabilities"] = {
+        "modes": ["edit"],
+        "max_n": 1,
+        "supports_refs": True,
+        "max_refs": 2,
+        "supports_negative": False,
+        "supports_seed": False,
+    }
+    p["params_schema"] = {
+        "version": 1,
+        "params": [
+            {"key": "size", "type": "size", "default": "1K"},
+            {"key": "n", "type": "integer", "min": 1, "max": 1, "default": 1},
+            {"key": "mode", "type": "enum", "options": ["t2i", "edit"], "default": "edit"},
+        ],
+    }
+    p["default_params"] = {"size": "1K", "n": 1, "mode": "edit"}
+    assert client.post("/api/models", json=p).status_code == 201
+    assert client.put("/api/models/edit-only/secret", json={"value": "edit-secret-1234"}).status_code == 200
+    pid = _prompt(client)
+    # 未传 mode：default_params.mode=edit 先参与能力解析（仅支持 edit 的模型应解析成功并进入 edit 校验）
+    r = client.post("/api/generations/estimate", json={"prompt_id": pid, "model_key": "edit-only", "n": 1, "params": {}})
+    assert r.status_code == 422, r.text
+    assert "参考图" in r.json()["error"]["message"]
+    up = client.post(
+        "/api/uploads", files={"file": ("ref.png", png, "image/png")}, data={"purpose": "edit_ref"}
+    ).json()
+    r2 = client.post(
+        "/api/generations/estimate",
+        json={"prompt_id": pid, "model_key": "edit-only", "n": 1, "params": {}, "ref_upload_ids": [up["upload_id"]]},
+    )
+    assert r2.status_code == 200, r2.text
+    assert r2.json()["unit_cost_cny"] == 0.05 and r2.json()["est_total_cny"] == 0.05

@@ -340,9 +340,8 @@ def test_estimate_dry_run_and_decoupled_from_paid_guard(wb, fake_dir):
         r_dec = _submit(c, pid, "tok-decoupled", n=1)
         assert r_dec.status_code == 202, r_dec.text
         g_dec = wait_for_generation(c, r_dec.json()["generation_id"])
-        assert g_dec["status"] == "succeeded"
         # 未配置任何限额时旧 paid 状态不会产生 blocked_kill/blocked_hardstop/blocked_budget/blocked_approval
-        assert c.get("/api/generations/%d" % g_dec["id"]).json()["status"] == "succeeded"
+        assert g_dec["status"] == "succeeded"
         fake_dir.reset()
 
         # approval_id 如提供仍透传给可选付费后端
@@ -370,6 +369,7 @@ def test_quota_blocks_generation_and_scope(wb, fake_dir):
         assert st["blocked"] is False
         for bad in (
             {"enabled": True, "daily_cny": -1, "total_cny": None},
+            {"enabled": True, "daily_cny": 0, "total_cny": None},
             {"enabled": True, "daily_cny": "abc", "total_cny": None},
             {"enabled": True, "daily_cny": 10**12, "total_cny": None},
             {"enabled": "yes", "daily_cny": None, "total_cny": None},

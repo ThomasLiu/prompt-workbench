@@ -4,7 +4,7 @@
 - 默认实现 FileSecretBackend：值存 $WB_HOME/secrets.env（0600、属主校验、非符号链接），
   兼容读取 macOS Keychain 与（仅 WB_ALLOW_ENV_KEYS=1 时）进程环境变量；
   尾号等元数据单独存 $WB_HOME/secret-meta.json（0600），不与模型配置混存、不入库。
-- 具体存放位置/加密方式/最终表结构待 item 397 调研结论后再定；届时替换本后端即可。
+- 具体存放位置/加密方式/最终表结构待后续调研结论再定；届时替换本后端即可。
 """
 
 from __future__ import annotations
@@ -39,6 +39,10 @@ class SecretValidationError(ValueError):
     pass
 
 
+class SecretStoreError(RuntimeError):
+    """密钥存储本身不可信（权限/属主/符号链接/读取失败）时拒绝覆盖。"""
+
+
 def validate_secret_name(name: str) -> str:
     if not isinstance(name, str) or not SECRET_NAME_RE.match(name):
         raise SecretValidationError("密钥名非法（需大写字母/数字/下划线）")
@@ -60,9 +64,15 @@ def validate_secret_value(value: Any) -> str:
 
 
 def masked_tail_of(value: str | None) -> str | None:
-    if not value or len(value) < 8:
+    """脱敏尾号：≥12 位取末 4 位，8–11 位只取末 2 位，4–7 位不返回尾号。"""
+    if not value:
         return None
-    return value[-4:]
+    n = len(value)
+    if n >= 12:
+        return value[-4:]
+    if n >= 8:
+        return value[-2:]
+    return None
 
 
 @dataclass
@@ -117,21 +127,41 @@ class FileSecretBackend(SecretBackend):
         self._cache: dict[str, str | None] = {}
 
     # ---------- 读取 ----------
-    def _read_env_file(self) -> dict[str, str]:
+    def _env_file_state(self) -> tuple[str, str]:
+        """返回 ("missing"|"ok"|"unsafe", reason)。"""
         path = self.settings.secrets_path
         try:
-            if not path.exists():
-                return {}
             st = os.lstat(str(path))
-            if stat.S_ISLNK(st.st_mode):
-                return {}
-            if st.st_uid != os.getuid():
-                return {}
-            if st.st_mode & 0o077:
-                return {}
-            text = path.read_text(encoding="utf-8")
-        except OSError:
+        except FileNotFoundError:
+            return "missing", ""
+        except OSError as e:
+            return "unsafe", "无法读取文件状态（%s）" % type(e).__name__
+        if stat.S_ISLNK(st.st_mode):
+            return "unsafe", "文件是符号链接"
+        if not stat.S_ISREG(st.st_mode):
+            return "unsafe", "不是普通文件"
+        if st.st_uid != os.getuid():
+            return "unsafe", "属主不是当前用户"
+        if st.st_mode & 0o077:
+            return "unsafe", "权限过宽（需 0600）"
+        return "ok", ""
+
+    def _read_env_file_checked(self) -> dict[str, str]:
+        state, reason = self._env_file_state()
+        if state == "missing":
             return {}
+        if state != "ok":
+            raise SecretStoreError(
+                "密钥文件 %s 不可信（%s），拒绝覆盖；请修复权限为 0600、属主为当前用户并确保不是符号链接后再保存"
+                % (self.settings.secrets_path, reason)
+            )
+        try:
+            text = self.settings.secrets_path.read_text(encoding="utf-8")
+        except OSError as e:
+            raise SecretStoreError(
+                "无法读取密钥文件 %s（%s），拒绝覆盖；请修复权限后重试"
+                % (self.settings.secrets_path, type(e).__name__)
+            )
         out: dict[str, str] = {}
         for line in text.splitlines():
             line = line.strip()
@@ -143,6 +173,12 @@ class FileSecretBackend(SecretBackend):
             if k:
                 out[k] = v
         return out
+
+    def _read_env_file(self) -> dict[str, str]:
+        try:
+            return self._read_env_file_checked()
+        except SecretStoreError:
+            return {}
 
     def _write_env_file(self, values: dict[str, str]) -> None:
         lines = ["# prompt-workbench secrets (0600) — 由系统配置页写入，请勿提交到版本库"]
@@ -209,7 +245,8 @@ class FileSecretBackend(SecretBackend):
     def set(self, name: str, value: str) -> SecretStatus:
         validate_secret_name(name)
         value = validate_secret_value(value)
-        values = self._read_env_file()
+        # 文件存在但不可信（符号链接/属主不符/权限过宽/读取失败）时拒绝覆盖，避免丢失既有密钥
+        values = self._read_env_file_checked()
         values[name] = value
         self._write_env_file(values)
         ts = now_iso()

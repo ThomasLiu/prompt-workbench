@@ -30,10 +30,10 @@ def _norm_cap_value(val: Any) -> float | None:
     if val is None or val == "":
         return None
     if isinstance(val, bool) or not isinstance(val, (int, float)):
-        raise unprocessable("quota_invalid", "额度必须是非负数字")
+        raise unprocessable("quota_invalid", "额度必须是大于 0 的数字")
     fv = float(val)
-    if not math.isfinite(fv) or fv < 0 or fv > MAX_CAP_CNY:
-        raise unprocessable("quota_invalid", "额度必须是非负数字")
+    if not math.isfinite(fv) or fv <= 0 or fv > MAX_CAP_CNY:
+        raise unprocessable("quota_invalid", "额度必须是大于 0 的数字")
     return round(fv, 6)
 
 
@@ -43,7 +43,7 @@ def _normalize_stored(raw: Any) -> dict[str, Any]:
     out["enabled"] = bool(raw.get("enabled", False))
     for key in ("daily_cny", "total_cny"):
         val = raw.get(key)
-        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)) and float(val) >= 0:
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)) and float(val) > 0:
             out[key] = round(float(val), 6)
         else:
             out[key] = None
@@ -102,11 +102,21 @@ def usage_by_type(conn: sqlite3.Connection) -> dict[str, dict[str, float]]:
     }
 
 
+def pending_reserved_cny(conn: sqlite3.Connection) -> float:
+    """在途生成批次预占：queued/running 批次按 max(est_cost_cny - total_cost_cny, 0) 计入限额预检。"""
+    row = conn.execute(
+        "SELECT COALESCE(SUM(MAX(COALESCE(est_cost_cny, 0) - COALESCE(total_cost_cny, 0), 0)), 0) AS s "
+        "FROM generations WHERE status IN ('queued','running')"
+    ).fetchone()
+    return _round_money(row["s"])
+
+
 def quota_status(conn: sqlite3.Connection) -> dict[str, Any]:
     cfg = get_quota_config(conn)
     usage = usage_by_type(conn)
     today_used = usage["today"]["total"]
     total_used = usage["all_time"]["total"]
+    pending = pending_reserved_cny(conn)
     enabled = cfg["enabled"]
     daily = cfg["daily_cny"]
     total_cap = cfg["total_cny"]
@@ -148,6 +158,7 @@ def quota_status(conn: sqlite3.Connection) -> dict[str, Any]:
         "near_daily": near_daily,
         "near_total": near_total,
         "has_usage": bool(today_used > 0 or total_used > 0),
+        "pending_cny": pending,
         "usage": usage,
         "updated_at": now_iso(),
     }
@@ -159,8 +170,11 @@ def quota_block_for_spend(conn: sqlite3.Connection, estimated_cny: float | None 
     if not cfg["enabled"]:
         return None
     usage = usage_by_type(conn)
-    today_used = usage["today"]["total"]
-    total_used = usage["all_time"]["total"]
+    pending = pending_reserved_cny(conn)
+    today_recorded = usage["today"]["total"]
+    total_recorded = usage["all_time"]["total"]
+    today_used = _round_money(today_recorded + pending)
+    total_used = _round_money(total_recorded + pending)
     est: float | None
     if estimated_cny is None:
         est = None
@@ -169,17 +183,22 @@ def quota_block_for_spend(conn: sqlite3.Connection, estimated_cny: float | None 
             est = max(0.0, float(estimated_cny))
         except Exception:
             est = 0.0
-    for scope, cap, used in (("daily", cfg["daily_cny"], today_used), ("total", cfg["total_cny"], total_used)):
+        if not math.isfinite(est):
+            est = 0.0
+    for scope, cap, used, recorded in (
+        ("daily", cfg["daily_cny"], today_used, today_recorded),
+        ("total", cfg["total_cny"], total_used, total_recorded),
+    ):
         if cap is None:
             continue
-        if est is None:
-            hit = used >= cap - 1e-9
-        else:
-            hit = used + est > cap + 1e-9
+        # 已用达到上限即拦（与 quota_status / 对话 / 反推口径一致）；est>0 时同时检查 已用+预估 > 上限
+        hit = used >= cap - 1e-9 or (est is not None and est > 0 and used + est > cap + 1e-9)
         if hit:
             return {
                 "scope": scope,
                 "used": _round_money(used),
+                "recorded_used": _round_money(recorded),
+                "pending_cny": pending,
                 "cap": cap,
                 "estimated_cny": (round(est, 6) if est is not None else None),
                 "used_plus_estimate_cny": _round_money(used + (est or 0.0)),
@@ -194,15 +213,19 @@ def check_quota_before_spend(conn: sqlite3.Connection, estimated_cny: float | No
         return
     scope = hit["scope"]
     label = "今日额度已用完" if scope == "daily" else "总额度已用完"
+    pending_note = ""
+    if hit.get("pending_cny"):
+        pending_note = "（含在途预占 ¥%.2f）" % hit["pending_cny"]
     if hit["estimated_cny"] is not None:
-        msg = "%s：已用 ¥%.2f / 额度 ¥%.2f，本次预估 ¥%.2f。这次没有提交，也没有扣费。" % (
+        msg = "%s：已用 ¥%.2f%s / 额度 ¥%.2f，本次预估 ¥%.2f。这次没有提交，也没有扣费。" % (
             label,
             hit["used"],
+            pending_note,
             hit["cap"],
             hit["estimated_cny"],
         )
     else:
-        msg = "%s：已用 ¥%.2f / 额度 ¥%.2f。这次没有提交，也没有扣费。" % (label, hit["used"], hit["cap"])
+        msg = "%s：已用 ¥%.2f%s / 额度 ¥%.2f。这次没有提交，也没有扣费。" % (label, hit["used"], pending_note, hit["cap"])
     raise conflict("blocked_quota", msg, hit)
 
 
@@ -220,6 +243,7 @@ __all__ = [
     "check_quota_before_spend",
     "describe_quota_block",
     "get_quota_config",
+    "pending_reserved_cny",
     "quota_block_for_spend",
     "quota_status",
     "update_quota_config",

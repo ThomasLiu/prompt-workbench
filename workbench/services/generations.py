@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from typing import Any
 
@@ -211,7 +212,16 @@ def prepare_generation(
     raw_passthrough: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     raw_params = params if isinstance(params, dict) else {}
-    mode_hint = str(mode or raw_params.get("mode") or "t2i")
+    requested_mode = mode or raw_params.get("mode")
+    if requested_mode is None and model_key:
+        # 模型 default_params.mode 先参与能力解析（显式 model_key 时可预读；未传 mode 时不被误判为 t2i）
+        mrow = conn.execute("SELECT * FROM model_configs WHERE key=?", (model_key,)).fetchone()
+        if mrow is not None:
+            probe_model = models_svc.parse_model_row_raw(mrow)
+            default_mode = (probe_model.get("default_params") or {}).get("mode")
+            if isinstance(default_mode, str) and default_mode:
+                requested_mode = default_mode
+    mode_hint = str(requested_mode or "t2i")
     capability = "edit" if mode_hint == "edit" else "t2i"
     # 未显式指定 model_key 时按能力指派 → 默认模型解析（生图 t2i / 改图 edit）
     model = models_svc.resolve_capability_model(
@@ -249,7 +259,7 @@ def prepare_generation(
             "模型『%s』不支持生图/改图能力" % models_svc.model_display(model),
             {"model_key": model_key, "capabilities": caps},
         )
-    mode_final = str(mode or merged.get("mode") or "t2i")
+    mode_final = str(mode or merged.get("mode") or requested_mode or "t2i")
     if mode_final not in ("t2i", "edit"):
         raise unprocessable("validation_error", "mode 只能是 t2i 或 edit")
     if mode_final not in (caps.get("modes") or []):
@@ -324,6 +334,9 @@ def prepare_generation(
     else:
         raise unprocessable("model_config_invalid", "未知后端类型")
 
+    if not math.isfinite(unit_cost) or unit_cost < 0:
+        unit_cost = 0.0
+    unit_cost = round(unit_cost, 4)
     est_total = round(unit_cost * n_final, 4)
 
     return {
