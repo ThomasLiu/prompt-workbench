@@ -217,12 +217,14 @@ def test_http_json_model_no_code_change_end_to_end(client, wb, mock_http):
     t = client.post("/api/models/mock-http/test")
     assert t.status_code == 200 and t.json()["ok"] is True
 
-    # 生成历史 & 花费
+    # 生成历史 & 花费（工作台自有账本）
     spend = client.get("/api/reports/spend?days=30")
     assert spend.status_code == 200
     sj = spend.json()
     assert any(m["model_key"] == "mock-http" and m["cost_cny"] == 0.1 for m in sj["workbench_by_model"])
-    assert sj["budget"] is not None and sj["budget"]["total_cap"] == 15.0
+    assert sj["quota"]["today_used_cny"] == 0.1
+    assert round(sj["workbench_usage"]["today"]["generation"], 4) == 0.1
+    assert "budget" not in sj
 
 
 def globals_sum(items):
@@ -357,6 +359,7 @@ def test_paid_status_budget_proxy_and_cache_ttl(wb, fake_dir):
         r = c.get("/api/system/paid-status")
         assert r.status_code == 200
         d = r.json()
+        assert d["diagnostic_only"] is True and d["optional_backend"] is True
         assert d["stale"] is False and d["error"] is None
         assert d["kill_active"] is False
         assert d["hard_stops"] == {}
@@ -410,6 +413,7 @@ def test_kill_endpoint_calls_paid_guard_and_refreshes(wb, fake_dir):
         body = r.json()
         assert body["result"]["ok"] is True
         assert body["status"]["kill_active"] is True
+        assert body["diagnostic_only"] is True
         kills = [x for x in fake_dir.calls() if x.get("sub") == "kill"]
         assert len(kills) == 1
         assert kills[0]["reason"] == "test emergency"

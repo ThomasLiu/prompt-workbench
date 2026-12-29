@@ -44,6 +44,63 @@ export function fmtCost(v) {
   return "¥" + n.toFixed(4);
 }
 
+export function fmtYuan(v) {
+  const n = Number(v || 0);
+  return "¥" + n.toFixed(2);
+}
+
+// 限额预检辅助（与服务端 blocked_quota 口径一致：已用 + 预估 > 上限）
+export function quotaBlockForEstimate(quota, estTotal) {
+  if (!quota || !quota.enabled) return null;
+  const est = Number(estTotal || 0);
+  if (quota.daily_cny !== null && quota.daily_cny !== undefined) {
+    const used = Number(quota.today_used_cny || 0);
+    if (used + est > Number(quota.daily_cny) + 1e-9) {
+      return { scope: "daily", title: "今日额度已用完", used, cap: Number(quota.daily_cny), estimated: est };
+    }
+  }
+  if (quota.total_cny !== null && quota.total_cny !== undefined) {
+    const used = Number(quota.total_used_cny || 0);
+    if (used + est > Number(quota.total_cny) + 1e-9) {
+      return { scope: "total", title: "总额度已用完", used, cap: Number(quota.total_cny), estimated: est };
+    }
+  }
+  return null;
+}
+
+export function quotaExceededInfo(quota) {
+  if (!quota || !quota.enabled) return null;
+  if (quota.today_exceeded && quota.daily_cny !== null && quota.daily_cny !== undefined) {
+    return { scope: "daily", title: "今日额度已用完", used: Number(quota.today_used_cny || 0), cap: Number(quota.daily_cny) };
+  }
+  if (quota.total_exceeded && quota.total_cny !== null && quota.total_cny !== undefined) {
+    return { scope: "total", title: "总额度已用完", used: Number(quota.total_used_cny || 0), cap: Number(quota.total_cny) };
+  }
+  return null;
+}
+
+export function quotaBlockFromError(details) {
+  if (!details) return null;
+  const scope = details.scope === "daily" ? "daily" : "total";
+  return {
+    scope,
+    title: scope === "daily" ? "今日额度已用完" : "总额度已用完",
+    used: Number(details.used || 0),
+    cap: Number(details.cap || 0),
+    estimated: details.estimated_cny !== null && details.estimated_cny !== undefined ? Number(details.estimated_cny) : null,
+  };
+}
+
+export function inlineQuotaAlert(info, onGoQuota) {
+  return h(
+    "div",
+    { class: "inline-alert", role: "alert" },
+    h("div", { style: { fontWeight: 600 } }, info.title),
+    h("div", {}, `已用 ${fmtYuan(info.used)} / 额度 ${fmtYuan(info.cap)}。这次没有提交，也没有扣费。`),
+    h("div", { class: "row" }, h("button", { class: "small", type: "button", onClick: onGoQuota }, "去调整额度 →"))
+  );
+}
+
 let toastTimer = null;
 export function toast(message, kind = "info") {
   const el = document.getElementById("toast");
@@ -56,14 +113,49 @@ export function toast(message, kind = "info") {
   toastTimer = setTimeout(() => el.classList.add("hidden"), kind === "error" ? 6000 : 3200);
 }
 
-export function openModal(title, bodyEl, actions = []) {
+export function openModal(title, bodyEl, actions = [], opts = {}) {
   const root = document.getElementById("modal-root");
+  const prevFocus = document.activeElement;
   const close = () => {
     clear(root);
     document.removeEventListener("keydown", onKey);
+    try {
+      if (prevFocus && typeof prevFocus.focus === "function" && document.contains(prevFocus)) prevFocus.focus();
+    } catch (_e) {
+      /* ignore */
+    }
+    if (typeof opts.onClose === "function") {
+      try {
+        opts.onClose();
+      } catch (_e) {
+        /* ignore */
+      }
+    }
   };
+  function focusables() {
+    if (!modal) return [];
+    return Array.from(
+      modal.querySelectorAll('a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')
+    ).filter((el) => el.offsetParent !== null || el === document.activeElement);
+  }
   function onKey(e) {
-    if (e.key === "Escape") close();
+    if (e.key === "Escape") {
+      close();
+      return;
+    }
+    if (e.key === "Tab") {
+      const els = focusables();
+      if (!els.length) return;
+      const first = els[0];
+      const last = els[els.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
   }
   const footer = h("div", { class: "row", style: { justifyContent: "flex-end", marginTop: "12px" } });
   for (const act of actions) {
@@ -71,6 +163,7 @@ export function openModal(title, bodyEl, actions = []) {
       "button",
       {
         class: act.primary ? "primary" : act.danger ? "danger" : "",
+        type: "button",
         onClick: async () => {
           try {
             const keep = await act.onClick?.(close);
@@ -86,7 +179,7 @@ export function openModal(title, bodyEl, actions = []) {
   }
   const modal = h(
     "div",
-    { class: "modal" },
+    { class: "modal", role: "dialog", "aria-modal": "true" },
     h("h3", { style: { marginTop: 0 } }, title),
     bodyEl,
     footer
@@ -98,7 +191,40 @@ export function openModal(title, bodyEl, actions = []) {
   );
   clear(root).appendChild(backdrop);
   document.addEventListener("keydown", onKey);
+  try {
+    const firstInput = modal.querySelector("input, textarea, select");
+    const target = firstInput || footer.querySelector("button");
+    if (target) target.focus();
+  } catch (_e) {
+    /* ignore */
+  }
   return close;
+}
+
+export function confirmDialog(title, message, opts = {}) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (v) => {
+      if (!settled) {
+        settled = true;
+        resolve(v);
+      }
+    };
+    openModal(
+      title,
+      h("div", { class: "small" }, message),
+      [
+        { label: opts.cancelLabel || "取消", onClick: () => { finish(false); } },
+        {
+          label: opts.confirmLabel || "确认",
+          danger: !!opts.danger,
+          primary: !opts.danger,
+          onClick: () => { finish(true); },
+        },
+      ],
+      { onClose: () => finish(false) }
+    );
+  });
 }
 
 export function openLightbox(url, metaEl) {

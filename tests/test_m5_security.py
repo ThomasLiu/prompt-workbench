@@ -229,14 +229,40 @@ def test_secrets_file_permissions_and_symlink_and_env_gate(wb):
     finally:
         os.environ.pop("DASHSCOPE_API_KEY", None)
         os.environ.pop("WB_ALLOW_ENV_KEYS", None)
-    # 设置页只显示配置状态，不回显密钥值
+    # 页面只显示配置状态，不回显密钥值（密钥元数据与模型配置分离）
     p.write_text("DASHSCOPE_API_KEY=%s\n" % secret, encoding="utf-8")
     os.chmod(str(p), 0o600)
     with wb.client() as c:
+        r = c.post(
+            "/api/models",
+            json={
+                "key": "dash-model",
+                "display_name": "DashScope 模型",
+                "backend_kind": "openai_compat",
+                "model_name": "qwen3-vl-plus",
+                "capabilities": {"img2prompt": True},
+                "params_schema": {"version": 1, "params": []},
+                "default_params": {},
+                "backend_config": {
+                    "base_url": "https://example.invalid/v1",
+                    "secret_name": "DASHSCOPE_API_KEY",
+                    "cost_cny_per_1k_in": 0.01,
+                    "cost_cny_per_1k_out": 0.03,
+                },
+            },
+        )
+        assert r.status_code == 201, r.text
+        assert secret not in r.text
+        mdl = c.get("/api/models/dash-model").json()
+        assert mdl["secret_name"] == "DASHSCOPE_API_KEY"
+        assert mdl["secret_configured"] is True
+        assert mdl["masked_tail"] == secret[-4:]
+        assert secret not in c.get("/api/models").text
         info = c.get("/api/system/info")
         assert info.status_code == 200
         assert secret not in info.text
-        assert info.json()["definitions"]["vlm"]["key_configured"] is True
+        m_info = [m for m in info.json()["models"] if m["key"] == "dash-model"][0]
+        assert m_info["secret_configured"] is True
 
 
 def test_external_network_guard_active():

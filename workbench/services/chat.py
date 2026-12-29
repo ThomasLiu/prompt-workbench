@@ -12,7 +12,9 @@ from ..config import Settings
 from ..db import tx
 from ..llm.base import LLMError
 from ..llm.openai_compat import make_rewrite_adapter
-from ..util import now_iso, redact, today_str
+from ..util import now_iso, redact
+from . import models as models_svc
+from . import quota as quota_svc
 from . import versions as versions_svc
 from .audit import audit_event
 from .diffing import diff_fields
@@ -32,34 +34,9 @@ SYSTEM_PROMPT_TEMPLATE = """你是「提示词工作台」的提示词改写助�
 RETRY_HINT = "\n\n上次输出不是合法 JSON。请只输出一个 JSON 对象，不要 Markdown 代码块或额外文字。"
 
 
-def aux_spent_today(conn: sqlite3.Connection) -> float:
-    today = today_str()
-    chat = conn.execute(
-        "SELECT COALESCE(SUM(cost_cny), 0) AS s FROM chat_messages WHERE substr(created_at, 1, 10)=?",
-        (today,),
-    ).fetchone()["s"]
-    i2p = conn.execute(
-        "SELECT COALESCE(SUM(cost_cny), 0) AS s FROM img2prompt_runs WHERE substr(created_at, 1, 10)=?",
-        (today,),
-    ).fetchone()["s"]
-    return float(chat or 0) + float(i2p or 0)
-
-
-def check_aux_cap(settings: Settings, conn: sqlite3.Connection) -> None:
-    spent = aux_spent_today(conn)
-    cap = float(settings.config.get("aux_daily_cap_cny", 2.0))
-    if spent >= cap - 1e-12:
-        raise conflict(
-            "aux_budget_exceeded",
-            "今日辅助调用（对话改写/反推）额度已用完：¥%.4f / ¥%.4f" % (spent, cap),
-            {"spent_today_cny": round(spent, 6), "cap_cny": cap},
-        )
-
-
-def _model_hint(conn: sqlite3.Connection) -> str:
-    from .models import get_default_model
-
-    model = get_default_model(conn)
+def _model_hint(conn: sqlite3.Connection, model: dict[str, Any] | None = None) -> str:
+    if model is None:
+        model = models_svc.get_default_model(conn)
     caps = (model or {}).get("capabilities") or {}
     hints: list[str] = []
     lang = caps.get("language_hint")
@@ -69,19 +46,19 @@ def _model_hint(conn: sqlite3.Connection) -> str:
         hints.append("该模型吃英文自然语言")
     elif lang == "en_tags":
         hints.append("该模型吃英文 tag")
-    if caps.get("supports_negative") is False:
+    if caps.get("supports_negative") is False and model and model.get("backend_kind") in models_svc.IMAGE_BACKEND_KINDS:
         hints.append("不支持负向提示词（negative 不会发送）")
     if model:
         hints.append("默认模型：%s" % (model.get("display_name") or model.get("key")))
     return "；".join(hints) or "未指定"
 
 
-def build_system_prompt(settings: Settings, conn: sqlite3.Connection) -> str:
+def build_system_prompt(settings: Settings, conn: sqlite3.Connection, model: dict[str, Any] | None = None) -> str:
     custom = str(settings.config.get("llm_system_prompt") or "").strip()
     template = custom or SYSTEM_PROMPT_TEMPLATE
     if "{{model_hint}}" in template:
-        return template.replace("{{model_hint}}", _model_hint(conn))
-    return template + "\n目标模型语境（仅作风格参考，不要写进输出）：" + _model_hint(conn)
+        return template.replace("{{model_hint}}", _model_hint(conn, model))
+    return template + "\n目标模型语境（仅作风格参考，不要写进输出）：" + _model_hint(conn, model)
 
 
 def thread_row_to_dict(row: sqlite3.Row | dict) -> dict[str, Any]:
@@ -266,6 +243,7 @@ def post_message(
     content: str,
     base_version_id: int | None = None,
     adapter=None,
+    model_key: str | None = None,
 ) -> dict[str, Any]:
     thread = conn.execute("SELECT * FROM chat_threads WHERE id=?", (int(thread_id),)).fetchone()
     if not thread:
@@ -292,15 +270,23 @@ def post_message(
             "SELECT * FROM prompt_versions WHERE id=?", (int(prompt["head_version_id"]),)
         ).fetchone()
 
-    check_aux_cap(settings, conn)
+    chat_model = models_svc.resolve_capability_model(
+        conn,
+        "chat_rewrite",
+        explicit_key=model_key,
+        secrets=settings.secrets,
+        require_secret=True,
+    )
+    quota_svc.check_quota_before_spend(conn, None)
 
-    llm_cfg = settings.llm_config()
+    backend = chat_model.get("backend_config") or {}
+    context_turns = int(backend.get("context_turns") or settings.config.get("context_turns", 10) or 10)
     prior_rows = _message_rows(conn, thread_id)
-    messages = _build_context_messages(prior_rows, content, vrow, int(llm_cfg.get("context_turns", 10)))
-    system = build_system_prompt(settings, conn)
+    messages = _build_context_messages(prior_rows, content, vrow, context_turns)
+    system = build_system_prompt(settings, conn, chat_model)
     if adapter is None:
-        adapter = make_rewrite_adapter(settings)
-    max_tokens = int(llm_cfg.get("max_tokens", 1200))
+        adapter = make_rewrite_adapter(settings, chat_model, settings.secrets)
+    max_tokens = int(backend.get("max_tokens", 1200))
 
     normalized: dict[str, Any] | None = None
     raw_text = ""
@@ -349,6 +335,8 @@ def post_message(
                     conn.execute("UPDATE chat_threads SET updated_at=? WHERE id=?", (err_ts, int(thread_id)))
             if e.kind == "timeout":
                 raise ApiError(504, "llm_timeout", msg)
+            if e.kind == "not_configured" and total_cost <= 0 and not has_usage:
+                raise ApiError(409, "model_secret_missing", msg, {"model_key": chat_model["key"]})
             raise ApiError(502, "llm_unavailable", msg)
         last_provider = result.provider
         last_model = result.model
@@ -446,7 +434,12 @@ def post_message(
             "chat_message",
             aid,
             "chat.message",
-            {"thread_id": int(thread_id), "message_id": aid, "version_id": int(vrow["id"])},
+            {
+                "thread_id": int(thread_id),
+                "message_id": aid,
+                "version_id": int(vrow["id"]),
+                "model_key": chat_model["key"],
+            },
         )
 
     row = conn.execute(

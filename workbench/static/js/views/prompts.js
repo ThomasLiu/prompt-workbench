@@ -5,10 +5,15 @@ import {
   clear,
   fmtTime,
   fmtCost,
+  fmtYuan,
   toast,
   openModal,
   openLightbox,
   renderDiffOps,
+  quotaBlockForEstimate,
+  quotaExceededInfo,
+  quotaBlockFromError,
+  inlineQuotaAlert,
   STATUS_LABELS,
   SOURCE_LABELS,
   statusBadge,
@@ -183,20 +188,36 @@ export async function renderPromptDetail(root, promptId, ctx) {
 
   let detail;
   let models;
+  let capsResp;
   try {
-    [detail, models] = await Promise.all([
+    [detail, models, capsResp] = await Promise.all([
       api("GET", `/api/prompts/${promptId}`),
       api("GET", "/api/models"),
+      api("GET", "/api/capabilities"),
+      ctx.refreshQuota ? ctx.refreshQuota() : Promise.resolve(null),
     ]);
   } catch (e) {
     clear(wrap).appendChild(h("div", { class: "panel error-text" }, fmtErr(e)));
     return;
   }
-  models = models.filter((m) => m.enabled);
+  models = (models || []).filter((m) => {
+    if (!m.enabled) return false;
+    const modes = (m.capabilities && m.capabilities.modes) || [];
+    return m.backend_kind !== "openai_compat" && m.backend_kind !== "anthropic_proxy" && (modes.includes("t2i") || modes.includes("edit"));
+  });
+  const capList = (capsResp && capsResp.capabilities) || [];
+  const chatCap = capList.find((c) => c.capability === "chat_rewrite") || null;
+  const t2iCap = capList.find((c) => c.capability === "t2i") || null;
+  const preferredModelKey = t2iCap && t2iCap.effective_model_key ? t2iCap.effective_model_key : null;
 
   const state = {
     detail,
     models,
+    chatCap,
+    quota: ctx.getQuota ? ctx.getQuota() : null,
+    chatDraft: "",
+    chatError: null,
+    genQuotaBlock: null,
     viewedVersionId: detail.prompt.head_version_id,
     viewedVersion: null,
     editing: true,
@@ -211,7 +232,8 @@ export async function renderPromptDetail(root, promptId, ctx) {
     chatBaseVersionId: detail.prompt.head_version_id,
     chatSending: false,
     chatContinueCandidate: null,
-    selectedModelKey: (models.find((m) => m.is_default) || models[0] || {}).key || "",
+    selectedModelKey:
+      (models.find((m) => m.key === preferredModelKey) || models.find((m) => m.is_default) || models[0] || {}).key || "",
     paramForm: null,
     refUploadIds: [],
     estimate: null,
@@ -703,6 +725,22 @@ export async function renderPromptDetail(root, promptId, ctx) {
     renderChatBody();
   }
 
+  function chatModelReady() {
+    const c = state.chatCap;
+    if (!c) return false;
+    return !!c.effective_model_key && !c.secret_warning && !["disabled", "missing", "incompatible"].includes(c.status);
+  }
+
+  async function refreshChatCapability() {
+    try {
+      const resp = await api("GET", "/api/capabilities");
+      const list = (resp && resp.capabilities) || [];
+      state.chatCap = list.find((c) => c.capability === "chat_rewrite") || null;
+    } catch (_e) {
+      /* ignore */
+    }
+  }
+
   function renderChatBody() {
     const versionOpts = state.detail.versions.map((v) => h("option", { value: v.id }, `v${v.version_no}`));
     const baseSel = h("select", { onChange: (e) => { state.chatBaseVersionId = Number(e.target.value); } }, versionOpts);
@@ -713,27 +751,69 @@ export async function renderPromptDetail(root, promptId, ctx) {
     if (!state.activeThreadId) msgBox.appendChild(h("div", { class: "small muted" }, "还没有对话，点「新对话」开始。"));
     for (const m of state.messages) msgBox.appendChild(chatMsgEl(m));
 
-    const input = h("textarea", { rows: 2, placeholder: "输入改写指令，如：把背景改成老城区巷子，保留猫和围巾" });
+    const quotaInfo = quotaExceededInfo(state.quota);
+    const modelReady = chatModelReady();
+    const alerts = h("div");
+    if (!modelReady) {
+      const cap = state.chatCap;
+      const msg = cap
+        ? cap.warning || cap.secret_warning || "还没有可用的『对话改写』模型，请先到 系统配置 → 能力指派 选择模型。"
+        : "还没有可用的『对话改写』模型，请先到 系统配置 → 能力指派 选择模型。";
+      const extra = cap && cap.secret_warning && cap.warning ? cap.secret_warning : null;
+      alerts.appendChild(
+        h(
+          "div",
+          { class: "inline-alert" },
+          h("div", {}, msg),
+          extra ? h("div", { class: "small" }, extra) : null,
+          h(
+            "div",
+            { class: "row" },
+            h(
+              "button",
+              { class: "small", type: "button", onClick: () => ctx.navigate(cap && cap.secret_warning ? "#/config?tab=models" : "#/config?tab=abilities") },
+              "去系统配置 →"
+            )
+          )
+        )
+      );
+    }
+    if (quotaInfo) alerts.appendChild(inlineQuotaAlert(quotaInfo, () => ctx.navigate("#/config?tab=quota")));
+    if (state.chatError) alerts.appendChild(h("div", { class: "inline-alert" }, state.chatError));
+
+    const input = h("textarea", {
+      rows: 2,
+      placeholder: "输入改写指令，如：把背景改成老城区巷子，保留猫和围巾",
+      value: state.chatDraft,
+      onInput: (e) => { state.chatDraft = e.target.value; },
+    });
+    const sendDisabled = state.chatSending || !state.activeThreadId || !modelReady || !!quotaInfo;
     const sendBtn = h(
       "button",
       {
         class: "primary",
-        disabled: state.chatSending || !state.activeThreadId,
+        disabled: sendDisabled,
         onClick: async () => sendChat(input, sendBtn),
       },
       "发送"
     );
+    const sendReason = !modelReady
+      ? "当前没有可用的对话改写模型"
+      : quotaInfo
+        ? "额度已用完，新操作会被拦下"
+        : "";
     const chips = ["更具体", "更简洁", "改成中文自然语言", "改成英文 tag", "补充光线/构图", "保持主体不变，只改背景"].map((c) =>
-      h("button", { class: "small", onClick: () => { input.value = c; input.focus(); } }, c)
+      h("button", { class: "small", onClick: () => { state.chatDraft = c; input.value = c; input.focus(); } }, c)
     );
     const contNote = h("div", { class: "small warn-text" }, state.chatContinueCandidate ? "下一条指令将基于上一候选继续（点发送后清除）" : "");
     clear(chatInputBox).appendChild(
       h(
         "div",
         { style: { marginTop: "8px" } },
+        alerts,
         h("div", { class: "row", style: { marginBottom: "6px" } }, chips),
         input,
-        h("div", { class: "row", style: { marginTop: "6px" } }, sendBtn, contNote)
+        h("div", { class: "row", style: { marginTop: "6px" } }, sendBtn, sendReason ? h("span", { class: "small warn-text" }, sendReason) : null, contNote)
       )
     );
     clear(chatMsgBox);
@@ -796,6 +876,23 @@ export async function renderPromptDetail(root, promptId, ctx) {
   async function sendChat(input, sendBtn) {
     const raw = input.value.trim();
     if (!raw || state.chatSending) return;
+    state.chatDraft = input.value;
+    state.chatError = null;
+    try {
+      if (ctx.refreshQuota) await ctx.refreshQuota();
+      state.quota = ctx.getQuota ? ctx.getQuota() : state.quota;
+    } catch (_e) {
+      /* ignore */
+    }
+    const qInfo = quotaExceededInfo(state.quota);
+    if (qInfo) {
+      renderChatBody();
+      return;
+    }
+    if (!chatModelReady()) {
+      renderChatBody();
+      return;
+    }
     state.chatSending = true;
     sendBtn.disabled = true;
     let content = raw;
@@ -808,12 +905,27 @@ export async function renderPromptDetail(root, promptId, ctx) {
         base_version_id: state.chatBaseVersionId || state.detail.prompt.head_version_id,
       });
       state.chatContinueCandidate = null;
+      state.chatDraft = "";
       input.value = "";
+      if (ctx.refreshQuota) await ctx.refreshQuota();
+      state.quota = ctx.getQuota ? ctx.getQuota() : state.quota;
       await loadMessages();
       await reloadDetail();
     } catch (e) {
+      if (e.code === "blocked_quota") {
+        state.quota = ctx.getQuota ? ctx.getQuota() : state.quota;
+        state.chatError = null;
+        renderChatBody();
+        return;
+      }
+      if (e.code === "model_unavailable" || e.code === "model_secret_missing" || e.code === "model_disabled") {
+        await refreshChatCapability();
+        state.chatError = null;
+        renderChatBody();
+        return;
+      }
+      state.chatError = fmtErr(e);
       toast(fmtErr(e), "error");
-      state.chatContinueCandidate = null;
       try {
         await loadMessages();
       } catch (_e2) {
@@ -919,7 +1031,17 @@ export async function renderPromptDetail(root, promptId, ctx) {
     const model = state.models.find((m) => m.key === state.selectedModelKey) || state.models[0];
     if (!model) {
       clear(genPanelBox).appendChild(h("h2", {}, "生成面板"));
-      genPanelBox.appendChild(h("div", { class: "small muted" }, "没有启用的模型，请先去「模型配置」启用一个。"));
+      genPanelBox.appendChild(
+        h("div", { class: "small muted" }, "还没有可用的生图模型，请先到 系统配置 → 能力指派 选择模型。")
+      );
+      genPanelBox.appendChild(
+        h(
+          "div",
+          { class: "row", style: { marginTop: "6px" } },
+          h("button", { class: "small", type: "button", onClick: () => ctx.navigate("#/config?tab=abilities") }, "去系统配置 →"),
+          h("button", { class: "small", type: "button", onClick: () => ctx.navigate("#/config?tab=models") }, "添加模型")
+        )
+      );
       return;
     }
     state.selectedModelKey = model.key;
@@ -1009,6 +1131,8 @@ export async function renderPromptDetail(root, promptId, ctx) {
     }
 
     const estimateBox = h("div", { class: "panel", style: { margin: "8px 0", background: "#131720" } });
+    const inlineAlertBox = h("div");
+    const genReasonEl = h("span", { class: "small warn-text" });
     const genBtn = h("button", { class: "primary", onClick: () => doGenerate() }, "生成");
 
     function readForm() {
@@ -1063,6 +1187,7 @@ export async function renderPromptDetail(root, promptId, ctx) {
           raw_passthrough: values.raw_passthrough,
         });
         state.estimate = est;
+        if (est && est.quota) state.quota = est.quota;
         state.estimateError = null;
         state.lastValues = values;
         renderEstimate();
@@ -1079,47 +1204,90 @@ export async function renderPromptDetail(root, promptId, ctx) {
       }
     }
 
+    function currentQuotaBlock() {
+      const est = state.estimate && state.estimate.est_total_cny !== undefined ? state.estimate.est_total_cny : null;
+      if (state.genQuotaBlock) return state.genQuotaBlock;
+      const q = state.quota || ctx.getQuota?.() || null;
+      if (est === null) return quotaExceededInfo(q);
+      return quotaBlockForEstimate(q, est);
+    }
+
+    function renderQuotaInline() {
+      const info = currentQuotaBlock();
+      clear(inlineAlertBox);
+      if (info) inlineAlertBox.appendChild(inlineQuotaAlert(info, () => ctx.navigate("#/config?tab=quota")));
+      if (genBtn) {
+        genBtn.disabled = !!info || state.estimateBusy;
+        genReasonEl.textContent = info ? "额度不足，本次提交会被拦下" : "";
+      }
+      return info;
+    }
+
     function renderEstimate() {
       clear(estimateBox);
       if (state.estimateError) {
         estimateBox.appendChild(h("div", { class: "error-text small" }, state.estimateError));
-        return;
-      }
-      if (state.estimateBusy) {
+      } else if (state.estimateBusy) {
         estimateBox.appendChild(h("div", { class: "small muted" }, "估算中…"));
-        return;
-      }
-      if (!state.estimate) {
+      } else if (!state.estimate) {
         estimateBox.appendChild(h("div", { class: "small muted" }, "点「估算」查看费用预估（dry-run ¥0）"));
-        return;
+      } else {
+        const e = state.estimate;
+        const q = state.quota || e.quota || ctx.getQuota?.() || null;
+        let qLine = "额度：未读取";
+        if (q) {
+          if (!q.enabled) {
+            qLine = `额度：限额未开启（仅统计）· 今日已用 ${fmtYuan(q.today_used_cny)} · 总额已用 ${fmtYuan(q.total_used_cny)}`;
+          } else {
+            const parts = [];
+            parts.push(q.daily_cny !== null && q.daily_cny !== undefined ? `今日 ${fmtYuan(q.today_used_cny)} / ${fmtYuan(q.daily_cny)}` : `今日已用 ${fmtYuan(q.today_used_cny)}（未设上限）`);
+            parts.push(q.total_cny !== null && q.total_cny !== undefined ? `总额 ${fmtYuan(q.total_used_cny)} / ${fmtYuan(q.total_cny)}` : `总额已用 ${fmtYuan(q.total_used_cny)}（未设上限）`);
+            qLine = `额度：${parts.join(" · ")}`;
+          }
+        }
+        estimateBox.appendChild(
+          h(
+            "div",
+            { class: "small" },
+            `预估 ${fmtCost(e.unit_cost_cny)} × ${e.n} = ${fmtCost(e.est_total_cny)} · ${e.provider || ""} / ${e.model || ""} / ${e.size || ""}`,
+            h("div", { class: "muted" }, qLine),
+            (e.warnings || []).length ? h("div", { class: "warn-text" }, e.warnings.join("；")) : null
+          )
+        );
       }
-      const e = state.estimate;
-      const bs = e.budget_snapshot?.budget || {};
-      estimateBox.appendChild(
-        h(
-          "div",
-          { class: "small" },
-          `预估 ${fmtCost(e.unit_cost_cny)} × ${e.n} = ${fmtCost(e.est_total_cny)} · ${e.provider || ""} / ${e.model || ""} / ${e.size || ""}`,
-          h("div", { class: "muted" }, `今日 ${fmtCost(bs.daily_used)}/${fmtCost(bs.daily_cap)} · 总额 ${fmtCost(bs.total_used)}/${fmtCost(bs.total_cap)}`),
-          (e.warnings || []).length ? h("div", { class: "warn-text" }, e.warnings.join("；")) : null
-        )
-      );
+      renderQuotaInline();
     }
 
     async function doGenerate() {
       const est = await doEstimate(true);
       if (!est) return;
+      if (ctx.refreshQuota) await ctx.refreshQuota();
+      state.quota = ctx.getQuota ? ctx.getQuota() : state.quota;
+      state.genQuotaBlock = null;
+      const pre = quotaBlockForEstimate(state.quota, est.est_total_cny);
+      if (pre) {
+        state.genQuotaBlock = pre;
+        renderEstimate();
+        return;
+      }
       const values = state.lastValues || readForm();
-      const bs = est.budget_snapshot?.budget || {};
+      const q = state.quota || est.quota || null;
+      let qText = "限额未开启（仅统计用量）";
+      if (q && q.enabled) {
+        const parts = [];
+        parts.push(q.daily_cny !== null && q.daily_cny !== undefined ? `今日已用 ${fmtYuan(q.today_used_cny)} / ${fmtYuan(q.daily_cny)}` : `今日已用 ${fmtYuan(q.today_used_cny)}`);
+        parts.push(q.total_cny !== null && q.total_cny !== undefined ? `总额已用 ${fmtYuan(q.total_used_cny)} / ${fmtYuan(q.total_cny)}` : `总额已用 ${fmtYuan(q.total_used_cny)}`);
+        qText = parts.join(" · ");
+      }
       const content = h(
         "div",
         { class: "small" },
         h("div", {}, `提示词版本：v${versionNo(state.viewedVersionId)} · 模型：${model.display_name}（${model.backend_kind}）`),
         h("div", {}, `张数：${est.n} · 尺寸/参数：${JSON.stringify(values.params)}`),
         h("div", {}, `单价 ${fmtCost(est.unit_cost_cny)} × ${est.n} = 总计 ${fmtCost(est.est_total_cny)}`),
-        h("div", { class: "muted" }, `余量：今日 ${fmtCost(bs.daily_used)}/${fmtCost(bs.daily_cap)} · 总额 ${fmtCost(bs.total_used)}/${fmtCost(bs.total_cap)}`),
+        h("div", { class: "muted" }, `当前用量：${qText}`),
         (est.warnings || []).length ? h("div", { class: "warn-text" }, est.warnings.join("；")) : null,
-        h("div", { class: "muted", style: { marginTop: "8px" } }, "确认后将创建生成批次；真实付费调用受 paid_guard 硬闸门约束。")
+        h("div", { class: "muted", style: { marginTop: "8px" } }, "确认后将创建生成批次；开启限额时按工作台账本（今日/累计）预检，超限会当场拦下。")
       );
       openModal("确认生成", content, [
         { label: "取消" },
@@ -1139,10 +1307,21 @@ export async function renderPromptDetail(root, promptId, ctx) {
                 raw_passthrough: values.raw_passthrough,
                 client_token: uuid(),
               });
+              state.genQuotaBlock = null;
               toast(`已提交批次 #${res.generation_id}`);
+              if (ctx.refreshQuota) await ctx.refreshQuota();
+              state.quota = ctx.getQuota ? ctx.getQuota() : state.quota;
+              renderEstimate();
               await refreshGenerations();
               return true;
             } catch (e) {
+              if (e.code === "blocked_quota") {
+                state.genQuotaBlock = quotaBlockFromError(e.details);
+                if (ctx.refreshQuota) await ctx.refreshQuota();
+                state.quota = ctx.getQuota ? ctx.getQuota() : state.quota;
+                renderEstimate();
+                return false;
+              }
               toast(fmtErr(e), "error");
               return false;
             }
@@ -1174,7 +1353,8 @@ export async function renderPromptDetail(root, promptId, ctx) {
         formBox,
         refBox,
         estimateBox,
-        h("div", { class: "row" }, h("button", { disabled: state.estimateBusy, onClick: () => doEstimate(true) }, "估算（¥0）"), genBtn)
+        inlineAlertBox,
+        h("div", { class: "row" }, h("button", { disabled: state.estimateBusy, onClick: () => doEstimate(true) }, "估算（¥0）"), genBtn, genReasonEl)
       )
     );
     renderEstimate();
@@ -1186,6 +1366,14 @@ export async function renderPromptDetail(root, promptId, ctx) {
     try {
       state.generations = await api("GET", `/api/generations?prompt_id=${promptId}&limit=10`);
       renderResults();
+    } catch (_e) {
+      /* ignore */
+    }
+    try {
+      if (ctx.refreshQuota) {
+        await ctx.refreshQuota();
+        state.quota = ctx.getQuota ? ctx.getQuota() : state.quota;
+      }
     } catch (_e) {
       /* ignore */
     }

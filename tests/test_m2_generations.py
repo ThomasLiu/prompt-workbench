@@ -276,7 +276,7 @@ def test_restart_recovery_running_to_uncertain_no_resend(wb, fake_dir):
         assert gen2["total_cost_cny"] == pytest.approx(0.1531, abs=1e-6)
 
 
-def test_estimate_dry_run_and_blocks(wb, fake_dir):
+def test_estimate_dry_run_and_decoupled_from_paid_guard(wb, fake_dir):
     with wb.client(config_patch={"paid_status_ttl_s": 0.0}) as c:
         pid, _ = _prompt(c)
         r = c.post(
@@ -294,7 +294,10 @@ def test_estimate_dry_run_and_blocks(wb, fake_dir):
         assert j["n"] == 4
         assert j["cached_possible"] is False
         assert isinstance(j["warnings"], list)
-        assert j["budget_snapshot"]["budget"]["total_cap"] == 15.0
+        # 不再读取旧付费守卫预算
+        assert "budget_snapshot" not in j
+        assert j["quota"]["enabled"] is False
+        assert j["quota_block"] is None
         dry = [x for x in fake_dir.calls() if x["kind"] == "dry_run"]
         assert len(dry) == 1
         assert dry[0]["dry_run"] is True and dry[0]["n"] == 1
@@ -313,60 +316,40 @@ def test_estimate_dry_run_and_blocks(wb, fake_dir):
         assert "4K" in e2["message"]
         fake_dir.set_behavior(dry_run_exit=0, dry_run_message="")
 
-        # 预算不足 → 409 blocked_budget
-        fake_dir.set_behavior(budget_override={"total_used": 14.9, "total_cap": 15.0})
-        r3 = _submit(c, pid, "tok-budget-total")
-        assert r3.status_code == 409 and r3.json()["error"]["code"] == "blocked_budget"
-
-        fake_dir.set_behavior(budget_override={"total_used": 0.0, "daily_used": 4.9, "daily_cap": 5.0})
-        r4 = _submit(c, pid, "tok-budget-daily")
-        assert r4.status_code == 409 and r4.json()["error"]["code"] == "blocked_budget"
-
+        # 解耦断言：旧付费守卫的 KILL / 硬停 / 预算超限 / 审批阈值状态都不参与工作台提交预检
         fake_dir.set_behavior(
+            status_override={
+                "kill": {"active": True, "reason": "manual kill"},
+                "hard_stops": {"minimax": {"reason": "Overdue"}, "seedream": {"reason": "AccountOverdueError 403"}},
+            },
             budget_override={
-                "daily_used": 0.0,
-                "per_bot": {"bot-12": {"daily_used": 2.9, "daily_cap": 3.0, "total_used": 0.0, "total_cap": 10.0}},
-            }
+                "total_used": 999.0,
+                "total_cap": 1.0,
+                "daily_used": 999.0,
+                "daily_cap": 1.0,
+                "per_bot": {"bot-12": {"daily_used": 999.0, "daily_cap": 1.0, "total_used": 999.0, "total_cap": 1.0}},
+                "approval_threshold_cny": 0.0001,
+            },
         )
-        r5 = _submit(c, pid, "tok-budget-bot")
-        assert r5.status_code == 409 and r5.json()["error"]["code"] == "blocked_budget"
-        fake_dir.reset()
-
-        # kill → 409 blocked_kill
-        fake_dir.set_behavior(status_override={"kill": {"active": True, "reason": "manual kill"}})
-        r6 = _submit(c, pid, "tok-kill")
-        assert r6.status_code == 409
-        assert r6.json()["error"]["code"] == "blocked_kill"
-        fake_dir.reset()
-
-        # 主通道 minimax hardstop → 409 blocked_hardstop
-        fake_dir.set_behavior(status_override={"hard_stops": {"minimax": {"reason": "Overdue"}}})
-        r7 = _submit(c, pid, "tok-hardstop")
-        assert r7.status_code == 409
-        assert r7.json()["error"]["code"] == "blocked_hardstop"
-        fake_dir.reset()
-
-        # 仅 seedream（兜底）硬停不拦截，但 estimate 给出警告
-        fake_dir.set_behavior(status_override={"hard_stops": {"seedream": {"reason": "AccountOverdueError 403"}}})
-        est_warn = c.post(
+        est2 = c.post(
             "/api/generations/estimate",
             json={"prompt_id": pid, "model_key": "auto-route", "params": {"size": "1.5K"}},
         ).json()
-        assert any("Seedream" in w for w in est_warn["warnings"])
-        r8 = _submit(c, pid, "tok-seedream-only", n=1)
-        assert r8.status_code == 202
-        gen8 = wait_for_generation(c, r8.json()["generation_id"])
-        assert gen8["status"] == "succeeded"
+        assert est2["quota_block"] is None
+        assert est2["warnings"] == []
+        r_dec = _submit(c, pid, "tok-decoupled", n=1)
+        assert r_dec.status_code == 202, r_dec.text
+        g_dec = wait_for_generation(c, r_dec.json()["generation_id"])
+        assert g_dec["status"] == "succeeded"
+        # 未配置任何限额时旧 paid 状态不会产生 blocked_kill/blocked_hardstop/blocked_budget/blocked_approval
+        assert c.get("/api/generations/%d" % g_dec["id"]).json()["status"] == "succeeded"
         fake_dir.reset()
 
-        # 超审批阈值（单张）：无 approval_id → 409 blocked_approval；带 approval_id → 202 且调用参数含 --approval
-        fake_dir.set_behavior(budget_override={"approval_threshold_cny": 0.1})
-        r9 = _submit(c, pid, "tok-approval-1")
-        assert r9.status_code == 409 and r9.json()["error"]["code"] == "blocked_approval"
-        r10 = _submit(c, pid, "tok-approval-2", n=1, approval_id="ap-123")
-        assert r10.status_code == 202, r10.text
-        gen10 = wait_for_generation(c, r10.json()["generation_id"])
-        assert gen10["status"] == "succeeded"
+        # approval_id 如提供仍透传给可选付费后端
+        r_ap = _submit(c, pid, "tok-approval", n=1, approval_id="ap-123")
+        assert r_ap.status_code == 202, r_ap.text
+        g_ap = wait_for_generation(c, r_ap.json()["generation_id"])
+        assert g_ap["status"] == "succeeded"
         gen_calls = [x for x in fake_dir.calls() if x["kind"] == "gen"]
         assert gen_calls[-1]["approval"] == "ap-123"
 
@@ -377,6 +360,83 @@ def test_estimate_dry_run_and_blocks(wb, fake_dir):
         assert r12.status_code == 422
         r13 = _submit(c, pid, "tok-edit-no-ref", mode="edit")
         assert r13.status_code == 422
+
+
+def test_quota_blocks_generation_and_scope(wb, fake_dir):
+    with wb.client() as c:
+        pid, _ = _prompt(c)
+        st = c.get("/api/system/quota").json()
+        assert st["enabled"] is False and st["daily_cny"] is None and st["total_cny"] is None
+        assert st["blocked"] is False
+        for bad in (
+            {"enabled": True, "daily_cny": -1, "total_cny": None},
+            {"enabled": True, "daily_cny": "abc", "total_cny": None},
+            {"enabled": True, "daily_cny": 10**12, "total_cny": None},
+            {"enabled": "yes", "daily_cny": None, "total_cny": None},
+            {"enabled": True, "daily_cny": True, "total_cny": None},
+        ):
+            rb = c.put("/api/system/quota", json=bad)
+            assert rb.status_code == 422, (bad, rb.text)
+            assert rb.json()["error"]["code"] == "quota_invalid"
+
+        # daily cap 0.2：首单预估 0.1531 通过并记账；第二单 0.1531+0.1531 > 0.2 → 409 blocked_quota
+        q = c.put("/api/system/quota", json={"enabled": True, "daily_cny": 0.2, "total_cny": None})
+        assert q.status_code == 200
+        qj = q.json()
+        assert qj["enabled"] is True and qj["daily_cny"] == 0.2 and qj["total_cny"] is None
+        assert qj["today_remaining_cny"] == 0.2 and qj["total_remaining_cny"] is None
+        r1 = _submit(c, pid, "tok-q-1", n=1)
+        assert r1.status_code == 202, r1.text
+        g1 = wait_for_generation(c, r1.json()["generation_id"])
+        assert g1["status"] == "succeeded"
+        assert g1["total_cost_cny"] == pytest.approx(0.1531, abs=1e-6)
+
+        st2 = c.get("/api/system/quota").json()
+        assert st2["today_used_cny"] == pytest.approx(0.1531, abs=1e-6)
+        assert st2["total_used_cny"] == pytest.approx(0.1531, abs=1e-6)
+        assert st2["today_remaining_cny"] == pytest.approx(0.0469, abs=1e-4)
+        assert st2["total_remaining_cny"] is None
+
+        est = c.post(
+            "/api/generations/estimate",
+            json={"prompt_id": pid, "model_key": "auto-route", "n": 1, "params": {"size": "1.5K"}},
+        ).json()
+        assert est["quota"]["today_used_cny"] == pytest.approx(0.1531, abs=1e-6)
+        assert est["quota_block"]["scope"] == "daily"
+
+        before = c.get("/api/generations?prompt_id=%d" % pid).json()
+        r2 = _submit(c, pid, "tok-q-2", n=1)
+        assert r2.status_code == 409
+        err = r2.json()["error"]
+        assert err["code"] == "blocked_quota"
+        assert err["details"]["scope"] == "daily"
+        assert err["details"]["used"] == pytest.approx(0.1531, abs=1e-6)
+        assert err["details"]["cap"] == 0.2
+        assert "今日额度已用完" in err["message"]
+        assert "没有提交" in err["message"]
+        assert len(c.get("/api/generations?prompt_id=%d" % pid).json()) == len(before)
+        assert len([x for x in fake_dir.calls() if x["kind"] == "gen"]) == 1
+
+        # total cap：daily 不限，总额 0.2 → scope=total
+        q2 = c.put("/api/system/quota", json={"enabled": True, "daily_cny": None, "total_cny": 0.2})
+        assert q2.status_code == 200 and q2.json()["daily_cny"] is None
+        r3 = _submit(c, pid, "tok-q-3", n=1)
+        assert r3.status_code == 409
+        e3 = r3.json()["error"]
+        assert e3["code"] == "blocked_quota" and e3["details"]["scope"] == "total"
+        assert "总额度已用完" in e3["message"]
+
+        # 关闭限额：只统计、不拦截
+        q3 = c.put("/api/system/quota", json={"enabled": False, "daily_cny": 0.2, "total_cny": 0.2})
+        assert q3.status_code == 200 and q3.json()["blocked"] is False
+        r4 = _submit(c, pid, "tok-q-4", n=1)
+        assert r4.status_code == 202, r4.text
+        g4 = wait_for_generation(c, r4.json()["generation_id"])
+        assert g4["status"] == "succeeded"
+        st4 = c.get("/api/system/quota").json()
+        assert st4["enabled"] is False
+        assert st4["today_used_cny"] == pytest.approx(0.3062, abs=1e-4)
+        assert st4["has_usage"] is True
 
 
 def test_cancel_queued_and_retry_failed(wb, fake_dir):

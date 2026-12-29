@@ -1,6 +1,6 @@
 // 生成历史与花费页。
 import { api, fmtErr } from "../api.js";
-import { h, clear, fmtTime, fmtCost, toast, statusBadge, STATUS_LABELS } from "../ui.js";
+import { h, clear, fmtTime, fmtCost, fmtYuan, toast, statusBadge, STATUS_LABELS } from "../ui.js";
 
 export async function renderHistory(root, ctx) {
   const spendBox = h("div");
@@ -16,7 +16,8 @@ export async function renderHistory(root, ctx) {
       clear(spendBox).appendChild(h("div", { class: "panel error-text" }, fmtErr(e)));
       return;
     }
-    const b = data.budget || {};
+    const q = data.quota || {};
+    const u = data.workbench_usage || {};
     const tot = data.workbench_totals || {};
     const errors = data.errors || [];
     clear(spendBox).appendChild(
@@ -41,14 +42,19 @@ export async function renderHistory(root, ctx) {
         h(
           "div",
           { class: "grid-cards", style: { marginTop: "8px" } },
-          h("div", { class: "card" }, h("div", { class: "small muted" }, "今日（paid 闸门）"), h("div", { class: "title" }, `${fmtCost(b.daily_used)} / ${fmtCost(b.daily_cap)}`)),
-          h("div", { class: "card" }, h("div", { class: "small muted" }, "累计（paid 闸门）"), h("div", { class: "title" }, `${fmtCost(b.total_used)} / ${fmtCost(b.total_cap)}`)),
-          h("div", { class: "card" }, h("div", { class: "small muted" }, `工作台批次（${days} 天）`), h("div", { class: "title" }, `${tot.generations || 0} 批 / ${tot.items || 0} 张`)),
-          h("div", { class: "card" }, h("div", { class: "small muted" }, "工作台累计费用"), h("div", { class: "title" }, fmtCost(tot.cost_cny))),
-          h("div", { class: "card" }, h("div", { class: "small muted" }, "成功张数 / 缓存命中"), h("div", { class: "title" }, `${tot.succeeded_items || 0} / ${tot.cached_items || 0}`))
+          h("div", { class: "card", style: { cursor: "default" } }, h("div", { class: "small muted" }, "今日已用（工作台账本）"), h("div", { class: "title" }, fmtYuan(q.today_used_cny))),
+          h("div", { class: "card", style: { cursor: "default" } }, h("div", { class: "small muted" }, "累计已用（工作台账本）"), h("div", { class: "title" }, fmtYuan(q.total_used_cny))),
+          h("div", { class: "card", style: { cursor: "default" } }, h("div", { class: "small muted" }, `工作台批次（${days} 天）`), h("div", { class: "title" }, `${tot.generations || 0} 批 / ${tot.items || 0} 张`)),
+          h("div", { class: "card", style: { cursor: "default" } }, h("div", { class: "small muted" }, "工作台累计费用（生成）"), h("div", { class: "title" }, fmtCost(tot.cost_cny))),
+          h("div", { class: "card", style: { cursor: "default" } }, h("div", { class: "small muted" }, "成功张数 / 缓存命中"), h("div", { class: "title" }, `${tot.succeeded_items || 0} / ${tot.cached_items || 0}`))
+        ),
+        h(
+          "div",
+          { class: "small muted", style: { marginTop: "8px" } },
+          `按类型（今日 / 累计）：生图 ${fmtYuan(u.today?.generation)} / ${fmtYuan(u.all_time?.generation)} · 对话改写 ${fmtYuan(u.today?.chat_rewrite)} / ${fmtYuan(u.all_time?.chat_rewrite)} · 反推 ${fmtYuan(u.today?.img2prompt)} / ${fmtYuan(u.all_time?.img2prompt)}`
         ),
         errors.length ? h("div", { class: "error-text small", style: { marginTop: "6px" } }, errors.join("；")) : null,
-        h("div", { class: "small muted", style: { marginTop: "8px" } }, "按模型"),
+        h("div", { class: "small muted", style: { marginTop: "8px" } }, "按模型（生成）"),
         h(
           "table",
           { class: "simple" },
@@ -63,8 +69,7 @@ export async function renderHistory(root, ctx) {
           { class: "simple" },
           h("tr", {}, ["提示词", "批次数", "费用"].map((x) => h("th", {}, x))),
           (data.workbench_by_prompt || []).map((r) => h("tr", {}, [r.title, r.generations, fmtCost(r.cost_cny)].map((x) => h("td", {}, String(x)))))
-        ),
-        data.report ? h("details", { style: { marginTop: "8px" } }, h("summary", {}, "imagegen.py report 原始 JSON（只读）"), h("pre", { class: "mono", style: { maxHeight: "200px", overflow: "auto" } }, JSON.stringify(data.report, null, 2))) : null
+        )
       )
     );
   }

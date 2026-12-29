@@ -22,7 +22,7 @@ class EstimateBody(BaseModel):
     version_id: int | None = None
     positive: str | None = None
     negative: str | None = None
-    model_key: str
+    model_key: str | None = None
     params: dict[str, Any] = Field(default_factory=dict)
     n: int | None = None
     mode: str | None = None
@@ -33,7 +33,7 @@ class EstimateBody(BaseModel):
 class GenerationCreate(BaseModel):
     prompt_id: int
     version_id: int | None = None
-    model_key: str
+    model_key: str | None = None
     n: int | None = None
     params: dict[str, Any] = Field(default_factory=dict)
     mode: str | None = None
@@ -134,26 +134,11 @@ def get_item_image(iid: int, conn=Depends(get_conn), settings=Depends(get_settin
 def reports_spend(
     days: int = 30,
     conn=Depends(get_conn),
-    paid=Depends(get_paid),
-    settings=Depends(get_settings),
 ):
+    from ..services import quota as quota_svc
+
     days = max(1, min(int(days or 30), 365))
     since = date_days_ago(days)
-    budget = None
-    report = None
-    errors: list[str] = []
-    try:
-        snap = paid.snapshot()
-        budget = snap.get("budget") if snap.get("budget") is not None else snap.get("budget_summary")
-        if snap.get("error"):
-            errors.append(redact(snap["error"], settings.secrets.all_values()))
-    except Exception as e:  # noqa: BLE001
-        errors.append(redact(str(e), settings.secrets.all_values()))
-    try:
-        report = paid.report(since=since)
-    except Exception as e:  # noqa: BLE001
-        errors.append(redact(str(e), settings.secrets.all_values()))
-
     by_model_rows = conn.execute(
         """SELECT g.model_key AS model_key,
                   COUNT(DISTINCT g.id) AS generations,
@@ -196,10 +181,10 @@ def reports_spend(
     return {
         "days": days,
         "since": since,
-        "budget": budget,
-        "report": report,
+        "quota": quota_svc.quota_status(conn),
+        "workbench_usage": quota_svc.usage_by_type(conn),
         "workbench_by_model": [_row(r) for r in by_model_rows],
         "workbench_by_prompt": [_row(r) for r in by_prompt_rows],
         "workbench_totals": _row(totals_row),
-        "errors": errors,
+        "errors": [],
     }

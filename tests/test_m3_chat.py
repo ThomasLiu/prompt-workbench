@@ -1,9 +1,8 @@
-"""M3 验收：对话改写（mock LLM）— 候选/adopt/旧版本不变、非法 JSON 重试 1 次、已采纳 409、不可用/超时、aux cap。"""
+"""M3 验收：对话改写（mock LLM，模型来自工作台模型配置 + 能力指派）— 候选/adopt/旧版本不变、非法 JSON 重试 1 次、已采纳 409、不可用/超时、无限额/无模型/无密钥拦截。"""
 
 from __future__ import annotations
 
 import json
-import sqlite3
 import socket
 import time
 
@@ -12,7 +11,7 @@ import pytest
 ORIGINAL = "一只戴红色围巾的橘猫，雨夜霓虹街头，近景，电影感"
 
 
-def _setup_llm(mock_http, monkeypatch, responder):
+def _setup_llm(mock_http, monkeypatch, responder, usage=(120, 60)):
     """responder(body: dict, call_idx: int) -> str（返回模型文本输出）"""
     state = {"calls": []}
 
@@ -23,16 +22,58 @@ def _setup_llm(mock_http, monkeypatch, responder):
         text = responder(body, idx)
         resp = {
             "content": [{"type": "text", "text": text}],
-            "usage": {"input_tokens": 120, "output_tokens": 60},
+            "usage": {"input_tokens": usage[0], "output_tokens": usage[1]},
             "model": "deepseek-v4.1-flash-1214",
             "stop_reason": "end_turn",
         }
         return 200, {"Content-Type": "application/json"}, resp
 
     mock_http.route("/v1/messages", handler)
-    monkeypatch.setenv("ANTHROPIC_BASE_URL", mock_http.url)
-    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "mock-token-xyz-123")
     return state
+
+
+def _configure_chat(
+    client,
+    base_url,
+    *,
+    key="chat-model",
+    token="mock-token-xyz-123",
+    model_name="claude-sonnet-5",
+    timeout_s=60,
+    max_tokens=1200,
+    cost_in=0.002,
+    cost_out=0.008,
+    secret=True,
+    assign=True,
+):
+    r = client.post(
+        "/api/models",
+        json={
+            "key": key,
+            "display_name": "对话改写模型",
+            "backend_kind": "anthropic_proxy",
+            "enabled": True,
+            "model_name": model_name,
+            "capabilities": {"chat_rewrite": True, "img2prompt": False, "max_n": 1},
+            "params_schema": {"version": 1, "params": []},
+            "default_params": {},
+            "backend_config": {
+                "base_url": base_url,
+                "max_tokens": max_tokens,
+                "timeout_s": timeout_s,
+                "cost_cny_per_1k_in": cost_in,
+                "cost_cny_per_1k_out": cost_out,
+            },
+        },
+    )
+    assert r.status_code == 201, r.text
+    if secret:
+        rs = client.put("/api/models/%s/secret" % key, json={"value": token})
+        assert rs.status_code == 200, rs.text
+    if assign:
+        ra = client.put("/api/capabilities/chat_rewrite", json={"model_key": key})
+        assert ra.status_code == 200, ra.text
+    return r.json()
 
 
 def _create_prompt(client, positive=ORIGINAL):
@@ -74,6 +115,7 @@ def test_chat_rewrite_adopt_new_version_and_context(client, mock_http, monkeypat
         )
         + "\n```",
     )
+    _configure_chat(client, mock_http.url)
     pid, v1 = _create_prompt(client)
     thread = _create_thread(client, pid)
     tid = thread["id"]
@@ -102,7 +144,7 @@ def test_chat_rewrite_adopt_new_version_and_context(client, mock_http, monkeypat
     pos_diff = am["diff_vs_base"]["fields"]["positive"]
     assert pos_diff["stats"]["added_chars"] > 0 and pos_diff["stats"]["removed_chars"] > 0
 
-    # mock LLM 收到的请求
+    # mock LLM 收到的请求（密钥来自工作台密钥接口）
     assert len(state["calls"]) == 1
     call = state["calls"][0]
     assert call["headers"]["authorization"] == "Bearer mock-token-xyz-123"
@@ -147,8 +189,8 @@ def test_chat_rewrite_adopt_new_version_and_context(client, mock_http, monkeypat
     assert a_item["suggested"]["positive"] == candidate
 
     # 审计：version.adopt 存在且不含 prompt 正文/消息原文
-    conn = sqlite3.connect(str(client.app.state.settings.db_path))
-    conn.row_factory = sqlite3.Row
+    conn = __import__("sqlite3").connect(str(client.app.state.settings.db_path))
+    conn.row_factory = __import__("sqlite3").Row
     rows = conn.execute("SELECT * FROM audit_events WHERE action='version.adopt'").fetchall()
     conn.close()
     assert len(rows) == 1
@@ -180,6 +222,7 @@ def test_chat_multiturn_context_and_branch_parent(client, mock_http, monkeypatch
         )
 
     state = _setup_llm(mock_http, monkeypatch, responder)
+    _configure_chat(client, mock_http.url)
     pid, v1 = _create_prompt(client)
     # 先手工建 v2，再基于 v1 对话
     v2 = client.post("/api/prompts/%d/versions" % pid, json={"positive": "手工 v2"}).json()["version"]
@@ -234,6 +277,7 @@ def test_chat_multiturn_context_and_branch_parent(client, mock_http, monkeypatch
 
 def test_chat_invalid_json_retry_once_then_error(client, mock_http, monkeypatch):
     state = _setup_llm(mock_http, monkeypatch, lambda body, idx: "抱歉，我无法输出 JSON。")
+    _configure_chat(client, mock_http.url)
     pid, _ = _create_prompt(client)
     tid = _create_thread(client, pid)["id"]
     r = client.post("/api/threads/%d/messages" % tid, json={"content": "改亮一点"})
@@ -257,7 +301,6 @@ def test_chat_invalid_json_retry_once_then_error(client, mock_http, monkeypatch)
 
     # 首次非法、第二次合法 → 重试成功
     mock_http.clear()
-    monkeypatch.setenv("ANTHROPIC_BASE_URL", mock_http.url)
     state2 = _setup_llm(
         mock_http,
         monkeypatch,
@@ -279,6 +322,7 @@ def test_chat_reply_only_null_positive_not_adoptable(client, mock_http, monkeypa
             ensure_ascii=False,
         ),
     )
+    _configure_chat(client, mock_http.url)
     pid, _ = _create_prompt(client)
     tid = _create_thread(client, pid)["id"]
     r = client.post("/api/threads/%d/messages" % tid, json={"content": "改背景"})
@@ -293,8 +337,8 @@ def test_chat_reply_only_null_positive_not_adoptable(client, mock_http, monkeypa
 
 def test_chat_llm_unavailable_and_timeout(wb, mock_http, monkeypatch):
     port = _closed_local_port()
-    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:%d" % port)
     with wb.client() as c:
+        _configure_chat(c, "http://127.0.0.1:%d" % port)
         pid, _ = _create_prompt(c)
         tid = _create_thread(c, pid)["id"]
         r = c.post("/api/threads/%d/messages" % tid, json={"content": "改一下"})
@@ -307,7 +351,8 @@ def test_chat_llm_unavailable_and_timeout(wb, mock_http, monkeypatch):
         return json.dumps({"reply": "late", "positive": "late", "negative": "", "note": ""})
 
     _setup_llm(mock_http, monkeypatch, slow)
-    with wb.client(config_patch={"llm": {"timeout_s": 0.12}}) as c2:
+    with wb.client() as c2:
+        _configure_chat(c2, mock_http.url, key="chat-model-timeout", timeout_s=0.12)
         pid2, _ = _create_prompt(c2)
         tid2 = _create_thread(c2, pid2)["id"]
         r2 = c2.post("/api/threads/%d/messages" % tid2, json={"content": "慢一点"})
@@ -315,21 +360,62 @@ def test_chat_llm_unavailable_and_timeout(wb, mock_http, monkeypatch):
         assert r2.json()["error"]["code"] == "llm_timeout"
 
 
-def test_chat_aux_daily_cap_and_thread_delete(wb, mock_http, monkeypatch):
-    _setup_llm(
+def test_chat_no_model_or_missing_secret_no_network(wb, mock_http):
+    state = _setup_llm(mock_http, None, lambda body, idx: json.dumps({"reply": "ok", "positive": "p", "negative": "", "note": ""}))
+    with wb.client() as c:
+        pid, _ = _create_prompt(c)
+        tid = _create_thread(c, pid)["id"]
+        # 1) 没有可用模型：明确中文错误，不发网络请求
+        r = c.post("/api/threads/%d/messages" % tid, json={"content": "改一下"})
+        assert r.status_code == 409
+        err = r.json()["error"]
+        assert err["code"] == "model_unavailable"
+        assert "对话改写" in err["message"] and "能力指派" in err["message"]
+        assert state["calls"] == [] and mock_http.requests == []
+        # 2) 有模型但未填密钥：明确中文错误，不发网络请求，不落 user 消息
+        _configure_chat(c, mock_http.url, secret=False, assign=True)
+        r2 = c.post("/api/threads/%d/messages" % tid, json={"content": "改一下"})
+        assert r2.status_code == 409
+        err2 = r2.json()["error"]
+        assert err2["code"] == "model_secret_missing"
+        assert "还没配置密钥" in err2["message"]
+        assert state["calls"] == [] and mock_http.requests == []
+        assert c.get("/api/threads/%d/messages" % tid).json() == []
+
+
+def test_chat_quota_daily_cap_and_thread_delete(wb, mock_http, monkeypatch):
+    state = _setup_llm(
         mock_http,
         monkeypatch,
         lambda body, idx: json.dumps({"reply": "ok", "positive": "p%d" % idx, "negative": "", "note": ""}),
     )
-    # 每次成本 0.00072；上限 0.0005 → 第一条通过、第二条 409
-    with wb.client(config_patch={"aux_daily_cap_cny": 0.0005}) as c:
+    # 每次成本 0.00072；开启限额日额度 0.0005 → 第一条通过并记账，第二条 409 blocked_quota
+    with wb.client() as c:
+        _configure_chat(c, mock_http.url)
+        q = c.put("/api/system/quota", json={"enabled": True, "daily_cny": 0.0005, "total_cny": None})
+        assert q.status_code == 200, q.text
         pid, v1 = _create_prompt(c)
         tid = _create_thread(c, pid)["id"]
         r1 = c.post("/api/threads/%d/messages" % tid, json={"content": "第一次"})
         assert r1.status_code == 200, r1.text
+        calls_after_first = len(state["calls"])
+        assert calls_after_first == 1
         r2 = c.post("/api/threads/%d/messages" % tid, json={"content": "第二次"})
         assert r2.status_code == 409
-        assert r2.json()["error"]["code"] == "aux_budget_exceeded"
+        err2 = r2.json()["error"]
+        assert err2["code"] == "blocked_quota"
+        assert err2["details"]["scope"] == "daily"
+        assert err2["details"]["cap"] == 0.0005
+        assert err2["details"]["used"] == pytest.approx(0.00072, abs=1e-6)
+        assert "今日额度已用完" in err2["message"]
+        assert len(state["calls"]) == calls_after_first  # 被拦下，不发网络请求
+        assert len(c.get("/api/threads/%d/messages" % tid).json()) == 2
+        # 用量账本统计到了这条消息
+        st = c.get("/api/system/quota").json()
+        assert st["today_used_cny"] == pytest.approx(0.00072, abs=1e-6)
+        assert st["usage"]["today"]["chat_rewrite"] == pytest.approx(0.00072, abs=1e-6)
+        assert st["today_exceeded"] is True and st["blocked"] is True
+        assert st["blocked_scope"] == "daily"
         # 采纳第一条后删除线程：版本仍在
         mid = r1.json()["assistant_message"]["id"]
         ad = c.post("/api/chat/messages/%d/adopt" % mid, json={})

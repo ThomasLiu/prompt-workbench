@@ -122,6 +122,7 @@ def export_dump(settings: Settings, out_path: str | Path) -> dict[str, Any]:
             "uploads",
             "img2prompt_runs",
             "model_configs",
+            "capability_models",
             "generations",
             "generation_items",
             "audit_events",

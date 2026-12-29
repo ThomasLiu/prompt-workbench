@@ -13,10 +13,11 @@ from ..llm.base import LLMError
 from ..llm.openai_compat import make_caption_adapter
 from ..util import now_iso, redact, truncate
 from . import images as images_svc
+from . import models as models_svc
 from . import prompts as prompts_svc
+from . import quota as quota_svc
 from . import versions as versions_svc
 from .audit import audit_event
-from .chat import check_aux_cap
 from .llm_json import extract_json_object
 
 STYLES = ("zh_natural", "en_natural", "en_tags")
@@ -132,6 +133,7 @@ def create_run(
     style: str,
     extra_instruction: str = "",
     vlm_key: str | None = None,
+    model_key: str | None = None,
 ) -> dict[str, Any]:
     images_svc.get_upload(conn, upload_id)
     if style not in STYLES:
@@ -142,10 +144,17 @@ def create_run(
         raise unprocessable("validation_error", "extra_instruction 必须是字符串")
     if len(extra_instruction) > 1000:
         raise unprocessable("validation_error", "extra_instruction 最长 1000 字")
-    check_aux_cap(settings, conn)
-    vlm_cfg = settings.vlm_config()
-    key_name = str(vlm_key or vlm_cfg.get("vlm_key") or "dashscope-qwen-vl")
-    model_name = str(vlm_cfg.get("model") or "qwen3-vl-plus")
+    caption_model = models_svc.resolve_capability_model(
+        conn,
+        "img2prompt",
+        explicit_key=(model_key or vlm_key),
+        secrets=settings.secrets,
+        require_secret=True,
+    )
+    quota_svc.check_quota_before_spend(conn, None)
+    backend = caption_model.get("backend_config") or {}
+    key_name = str(caption_model["key"])
+    model_name = str(caption_model.get("model_name") or backend.get("model") or key_name)
     ts = now_iso()
     with tx(conn):
         cur = conn.execute(
@@ -159,7 +168,7 @@ def create_run(
             "img2prompt_run",
             run_id,
             "img2prompt.create",
-            {"run_id": run_id, "upload_id": int(upload_id)},
+            {"run_id": run_id, "upload_id": int(upload_id), "model_key": key_name},
         )
     row = conn.execute("SELECT * FROM img2prompt_runs WHERE id=?", (run_id,)).fetchone()
     return run_row_to_dict(row)
@@ -197,13 +206,36 @@ def _process_run_inner(settings: Settings, conn: sqlite3.Connection, run_id: int
         _fail_run(settings, conn, run_id, "E_UPLOAD_MISSING: " + msg, None, 0.0)
         return
     mime = str(upload["mime"])
-    vlm_cfg = settings.vlm_config()
     style = row["style"]
     system = build_system_prompt(style)
     user_text = build_user_text(style, row["extra_instruction"] or "")
-    adapter = make_caption_adapter(settings)
-    max_tokens = int(vlm_cfg.get("max_tokens", 600))
-    timeout_s = float(vlm_cfg.get("timeout_s", 45))
+    model_key = str(row["vlm_key"] or "")
+    mrow = conn.execute("SELECT * FROM model_configs WHERE key=?", (model_key,)).fetchone() if model_key else None
+    if not mrow:
+        _fail_run(
+            settings,
+            conn,
+            run_id,
+            "E_MODEL_UNAVAILABLE: 反推模型 %s 已不存在，请到 系统配置 → 能力指派 重新选择模型" % model_key,
+            None,
+            0.0,
+        )
+        return
+    caption_model = models_svc.parse_model_row_raw(mrow)
+    if not caption_model["enabled"] or not models_svc.has_capability(caption_model, "img2prompt"):
+        _fail_run(
+            settings,
+            conn,
+            run_id,
+            "E_MODEL_UNAVAILABLE: 反推模型『%s』不可用（已停用或不再支持反推提示词）" % models_svc.model_display(caption_model),
+            None,
+            0.0,
+        )
+        return
+    backend = caption_model.get("backend_config") or {}
+    adapter = make_caption_adapter(settings, caption_model, settings.secrets)
+    max_tokens = int(backend.get("max_tokens", 600))
+    timeout_s = float(backend.get("timeout_s", 45))
     total_cost = 0.0
     last_raw = ""
     parsed: dict[str, Any] | None = None

@@ -128,12 +128,12 @@ def _seed_defaults(conn: sqlite3.Connection) -> None:
             "imagegen_path": "scripts/paid/imagegen.py",
             "paid_bot": "bot-12",
             "channel": "auto",
-            "channel_note": "自动路由：MiniMax H3 主 → 同一 task_key 非 ok ≥3 次切 Seedream 5.5（Seedream 当前硬停时兜底不可用）",
+            "channel_note": "可选付费后端：由外部 imagegen.py 自行路由（工作台不参与其规则）",
         }
         models = [
             (
                 "auto-route",
-                "自动路由（MiniMax H3 → Seedream 5.5）",
+                "自动路由（可选付费后端）",
                 "paid_imagegen",
                 1,
                 1,
@@ -146,7 +146,7 @@ def _seed_defaults(conn: sqlite3.Connection) -> None:
             ),
             (
                 "seedream-readonly",
-                "Seedream 5.5（只读说明，不参与生成）",
+                "只读说明模型（不参与生成）",
                 "paid_imagegen",
                 0,
                 0,
@@ -176,10 +176,11 @@ def _seed_defaults(conn: sqlite3.Connection) -> None:
                 {
                     "kind": "paid_imagegen",
                     "channel": "auto",
-                    "note": "只读说明：当前 imagegen.py 无公开 --provider；自动路由以 MiniMax H3 为主、连续失败 ≥3 次切 Seedream 5.5。",
+                    "note": "只读说明：可选付费后端由外部脚本管理 provider 与路由。",
                 },
             ),
         ]
+        has_default = bool(conn.execute("SELECT 1 FROM model_configs WHERE is_default=1 LIMIT 1").fetchone())
         for (
             key,
             display_name,
@@ -196,6 +197,9 @@ def _seed_defaults(conn: sqlite3.Connection) -> None:
             row = conn.execute("SELECT 1 FROM model_configs WHERE key=?", (key,)).fetchone()
             if row:
                 continue
+            seed_default = 1 if (is_default and not has_default) else 0
+            if seed_default:
+                has_default = True
             conn.execute(
                 """INSERT INTO model_configs
                    (key, display_name, backend_kind, enabled, is_default, provider, model_name,
@@ -207,7 +211,7 @@ def _seed_defaults(conn: sqlite3.Connection) -> None:
                     display_name,
                     backend_kind,
                     enabled,
-                    is_default,
+                    seed_default,
                     provider,
                     model_name,
                     json.dumps(caps, ensure_ascii=False),
@@ -226,6 +230,8 @@ def migrate(settings: Settings) -> list[int]:
     conn = connect(settings)
     applied: list[int] = []
     try:
+        # 迁移脚本可能重建父表（如扩展 BACKEND_KIND CHECK）；SQLite 要求在事务外关闭外键检查
+        conn.execute("PRAGMA foreign_keys=OFF")
         conn.execute(
             "CREATE TABLE IF NOT EXISTS schema_migrations ("
             "version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)"
@@ -256,6 +262,7 @@ def migrate(settings: Settings) -> list[int]:
                     pass
                 raise
             applied.append(version)
+        conn.execute("PRAGMA foreign_keys=ON")
         _seed_defaults(conn)
     finally:
         conn.close()

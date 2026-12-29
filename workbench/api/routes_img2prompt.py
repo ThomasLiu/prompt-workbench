@@ -23,6 +23,7 @@ class Img2PromptCreate(BaseModel):
     upload_id: int
     style: str
     extra_instruction: str | None = ""
+    model_key: str | None = None
     vlm_key: str | None = None
 
 
@@ -86,6 +87,7 @@ def create_img2prompt(
         style=body.style,
         extra_instruction=body.extra_instruction or "",
         vlm_key=body.vlm_key,
+        model_key=body.model_key,
     )
     background_tasks.add_task(i2p_svc.process_run, settings, run["run_id"])
     return {"run_id": run["run_id"], "status": "queued", "upload_id": run["upload_id"], "style": run["style"]}
