@@ -135,7 +135,40 @@ def required_missing_secrets(model: dict[str, Any], secrets: Any) -> list[str]:
     if not names or secrets is None:
         return names
     source = _secret_source_of(model)
-    return [n for n in names if not secret_get(secrets, n, source)]
+    missing: list[str] = []
+    for n in names:
+        st = secret_status(secrets, n, source)
+        if not st.configured:
+            missing.append(n)
+    return missing
+
+
+def _secret_status_or_conflict(secrets: Any, name: str, source: str, model_key: Any) -> Any:
+    """状态查询：区分「未配置」与「存储不可信 / 来源不可用」，后者映射为 409 明确信号。"""
+    try:
+        return secret_status(secrets, name, source)
+    except SecretStoreUnavailableError as e:
+        raise conflict(
+            "secret_keychain_unavailable",
+            str(e),
+            {"model_key": model_key, "secret_name": name, "secret_source": source},
+        )
+    except SecretStoreError as e:
+        raise conflict("secret_store_untrusted", str(e), {"model_key": model_key, "secret_name": name})
+
+
+def _ensure_secret_source_available(secrets: Any, source: str, model_key: Any) -> None:
+    if source != "keychain" or secrets is None:
+        return
+    avail = getattr(secrets, "keychain_available", None)
+    if callable(avail):
+        ok, reason = avail()
+        if not ok:
+            raise conflict(
+                "secret_keychain_unavailable",
+                "系统钥匙串不可用：%s" % reason,
+                {"model_key": model_key, "secret_source": "keychain"},
+            )
 
 
 def has_capability(model: dict[str, Any], capability: str) -> bool:
@@ -199,7 +232,7 @@ def parse_model_row(row: sqlite3.Row | dict, *, admin: bool = False, secrets: An
     secret_configured: bool | None = None
     masked_tail: str | None = None
     if primary_secret is not None and secrets is not None:
-        st = secret_status(secrets, primary_secret, secret_source)
+        st = _secret_status_or_conflict(secrets, primary_secret, secret_source, d.get("key"))
         secret_configured = bool(st.configured)
         masked_tail = st.masked_tail if st.configured else None
     last_test = None
@@ -693,6 +726,7 @@ def _row_values(v: dict[str, Any], ts: str) -> tuple:
 
 def create_model(conn: sqlite3.Connection, payload: dict[str, Any], *, secrets: Any = None) -> dict[str, Any]:
     v = validate_model_payload(payload)
+    _ensure_secret_source_available(secrets, v["secret_source"], v["key"])
     ts = now_iso()
     exists = conn.execute("SELECT 1 FROM model_configs WHERE key=?", (v["key"],)).fetchone()
     if exists:
@@ -763,6 +797,7 @@ def update_model(conn: sqlite3.Connection, key: str, payload: dict[str, Any], *,
             elif field == "display_name":
                 merged_payload[field] = existing["display_name"]
     v = validate_model_payload(merged_payload, key=key, existing_provider=existing.get("provider"))
+    _ensure_secret_source_available(secrets, v["secret_source"], key)
     ts = now_iso()
     with tx(conn):
         if v["is_default"]:
@@ -912,7 +947,10 @@ def test_model(conn: sqlite3.Connection, paid, key: str, *, settings=None) -> di
     elif kind in TEXT_BACKEND_KINDS:
         names, primary = model_secret_names_from(raw)
         source = _secret_source_of(raw)
-        secret_ok = bool(settings and primary and secret_get(settings.secrets, primary, source))
+        secret_ok = False
+        if settings and primary:
+            st = _secret_status_or_conflict(settings.secrets, primary, source, key)
+            secret_ok = bool(st.configured)
         if not names or not secret_ok:
             res = {"ok": False, "detail": "未配置密钥 %s" % (primary or (names[0] if names else "")), "exit_code": None}
         else:
@@ -1178,7 +1216,20 @@ def resolve_capability_model(
                 {"capability": capability},
             )
     if require_secret:
-        missing = required_missing_secrets(model, secrets)
+        try:
+            missing = required_missing_secrets(model, secrets)
+        except SecretStoreUnavailableError as e:
+            raise conflict(
+                "secret_keychain_unavailable",
+                str(e),
+                {"model_key": model["key"], "capability": capability, "secret_source": _secret_source_of(model)},
+            )
+        except SecretStoreError as e:
+            raise conflict(
+                "secret_store_untrusted",
+                str(e),
+                {"model_key": model["key"], "capability": capability},
+            )
         if missing:
             raise conflict(
                 "model_secret_missing",

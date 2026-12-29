@@ -12,12 +12,14 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import re
 import stat
 import subprocess
 import sys
+import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
@@ -211,12 +213,22 @@ class SecretBackend(ABC):
         return sorted(set(re.findall(r"\{\{secret:([A-Za-z0-9_]+)\}\}", text or "")))
 
 
-def _call_with_source(fn, name: str, source: str, *args):
-    """兼容未声明 source 参数的自定义 SecretBackend 实现。"""
+def _accepts_source(fn) -> bool:
+    """用签名判断后端方法是否接受 source 参数（避免宽泛 except TypeError 误吞内部异常）。"""
     try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return True
+    if "source" in sig.parameters:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+
+
+def _call_with_source(fn, name: str, source: str, *args):
+    """兼容未声明 source 参数的自定义 SecretBackend 实现（旧后端不具钥匙串能力）。"""
+    if _accepts_source(fn):
         return fn(name, *args, source=source)
-    except TypeError:
-        return fn(name, *args)
+    return fn(name, *args)
 
 
 def secret_get(backend: SecretBackend, name: str, source: str = "file") -> str | None:
@@ -363,10 +375,11 @@ class LocalSecretFileBackend(SecretBackend):
     def _keychain_service(name: str) -> str:
         return KNOWN_KEYCHAIN_SERVICES.get(name, "prompt-workbench-" + name.lower().replace("_", "-"))
 
-    def _read_keychain(self, name: str) -> str | None:
-        ok, _reason = self.keychain_available()
+    def _keychain_read_state(self, name: str) -> tuple[str, str | None, str]:
+        """返回 (state, value, reason)：state ∈ ok / missing / unavailable。"""
+        ok, reason = self.keychain_available()
         if not ok:
-            return None
+            return "unavailable", None, reason
         service = self._keychain_service(name)
         try:
             res = subprocess.run(
@@ -376,32 +389,32 @@ class LocalSecretFileBackend(SecretBackend):
                 timeout=5,
                 check=False,
             )
-            if res.returncode == 0 and res.stdout.strip():
-                return res.stdout.strip()
-        except Exception:
-            return None
-        return None
+        except FileNotFoundError:
+            return "unavailable", None, "未找到 security 命令"
+        except subprocess.TimeoutExpired:
+            return "unavailable", None, "读取系统钥匙串超时"
+        except Exception as e:  # noqa: BLE001
+            return "unavailable", None, "调用 security 失败（%s）" % type(e).__name__
+        if res.returncode == 0:
+            val = (res.stdout or "").strip()
+            return ("ok", val, "") if val else ("missing", None, "")
+        if res.returncode == 44:
+            return "missing", None, ""
+        return "unavailable", None, "security 返回退出码 %s" % res.returncode
+
+    def _read_keychain(self, name: str) -> str | None:
+        state, val, _reason = self._keychain_read_state(name)
+        return val if state == "ok" else None
 
     def _write_keychain(self, name: str, value: str) -> None:
         ok, reason = self.keychain_available()
         if not ok:
             raise SecretStoreUnavailableError("系统钥匙串不可用：%s" % reason)
         service = self._keychain_service(name)
-        try:
-            res = subprocess.run(
-                ["security", "add-generic-password", "-U", "-s", service, "-a", "prompt-workbench", "-w", value],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-        except FileNotFoundError:
-            raise SecretStoreUnavailableError("系统钥匙串不可用：未找到 security 命令")
-        except Exception as e:  # noqa: BLE001
-            raise SecretStoreUnavailableError("系统钥匙串不可用：调用 security 失败（%s）" % type(e).__name__)
-        if res.returncode != 0:
+        status = _keychain_framework_write(service, "prompt-workbench", value)
+        if status != 0:
             raise SecretStoreError(
-                "写入系统钥匙串失败（service=%s, exit=%s）；请检查钥匙串是否已解锁" % (service, res.returncode)
+                "写入系统钥匙串失败（service=%s, OSStatus=%s）；请检查钥匙串是否已解锁" % (service, status)
             )
 
     def _delete_keychain(self, name: str) -> bool:
@@ -429,10 +442,15 @@ class LocalSecretFileBackend(SecretBackend):
         if source == "external":
             return None
         if source == "keychain":
+            ok, reason = self.keychain_available()
+            if not ok:
+                raise SecretStoreUnavailableError("系统钥匙串不可用：%s" % reason)
             cache_key = ("keychain", name)
             if cache_key in self._cache:
                 return self._cache[cache_key]
-            val = self._read_keychain(name)
+            state, val, rsn = self._keychain_read_state(name)
+            if state == "unavailable":
+                raise SecretStoreUnavailableError("系统钥匙串不可用：%s" % rsn)
             if val is None and self._env_allowed():
                 ev = os.environ.get(name)
                 if ev:
@@ -485,9 +503,11 @@ class LocalSecretFileBackend(SecretBackend):
         if source == "external":
             return False
         if source == "keychain":
+            # 先完成目录 + meta 可信校验，再删除真值，避免「409 但密钥已删」
+            self._ensure_dir_for_write()
+            meta = self._meta_for_write()
             existed = self._delete_keychain(name)
             self._cache.pop(("keychain", name), None)
-            meta = self._meta_for_write() if self._secret_dir_state_ok() else {}
         else:
             dstate, dreason = _secret_dir_state(self._secret_dir())
             if dstate == "missing":
@@ -497,45 +517,56 @@ class LocalSecretFileBackend(SecretBackend):
                     "密钥目录 %s 不可信（%s），拒绝写入；请修复权限为 0700、属主为当前用户并确保不是符号链接"
                     % (self._secret_dir(), dreason)
                 )
+            # 先校验 meta 可信再做任何写/删动作
+            meta = self._meta_for_write()
             values = self._read_env_file_checked()
             existed = bool(values.pop(name, ""))
             if existed:
                 self._write_env_file(values)
-            meta = self._meta_for_write()
+            self._cache.pop(("env", name), None)
         if name in meta:
             meta.pop(name, None)
             self._write_meta(meta)
-        self._cache.pop(("env", name), None)
         return existed
-
-    def _secret_dir_state_ok(self) -> bool:
-        return _secret_dir_state(self._secret_dir())[0] == "ok"
 
     def status(self, name: str, source: str = "file") -> SecretStatus:
         source = source or "file"
-        value = self.get(name, source=source)
+        if source == "external":
+            return SecretStatus(name=name, configured=False, source=source)
+        if source == "keychain":
+            state, value, reason = self._keychain_read_state(name)
+            if state == "unavailable":
+                raise SecretStoreUnavailableError("系统钥匙串不可用：%s" % reason)
+            if value is None and self._env_allowed():
+                value = os.environ.get(name) or None
+        else:
+            # 文件来源：运行期不可信（权限/符号链接/属主/不可读）直接报错，不静默当未配置
+            values = self._read_env_file_checked()
+            value = values.get(name) or None
+            if value is None and self._env_allowed():
+                value = os.environ.get(name) or None
         if not value:
             return SecretStatus(name=name, configured=False, source=source)
         tail = masked_tail_of(value)
         meta = self._read_meta()
         entry = meta.get(name) if isinstance(meta.get(name), dict) else {}
         updated_at = entry.get("updated_at")
-        if entry.get("masked_tail") != tail:
+        if entry.get("masked_tail") != tail or entry.get("source") != source:
+            updated_at = now_iso()
             try:
                 meta = self._meta_for_write()
-                prev = meta.get(name) if isinstance(meta.get(name), dict) else {}
-                meta[name] = {
-                    "masked_tail": tail,
-                    "updated_at": prev.get("updated_at") or now_iso(),
-                    "source": source,
-                }
+                meta[name] = {"masked_tail": tail, "updated_at": updated_at, "source": source}
                 self._write_meta(meta)
             except Exception:
                 pass
         return SecretStatus(name=name, configured=True, masked_tail=tail, updated_at=updated_at, source=source)
 
     def all_values(self) -> list[str]:
-        """已配置的密钥值（仅用于日志脱敏）；不落盘、不外传。"""
+        """已配置的密钥值（仅用于日志脱敏）；不落盘、不外传。
+
+        - 无 keychain 引用（meta/cache 中无 source=keychain）时不扫描系统钥匙串（默认 file 模式零子进程）；
+        - 命中缓存优先，避免每次日志脱敏都重读钥匙串。
+        """
         values: list[str] = []
 
         def _add(v: str | None) -> None:
@@ -544,18 +575,24 @@ class LocalSecretFileBackend(SecretBackend):
 
         for _k, v in self._read_env_file().items():
             _add(v)
-        ok, _reason = self.keychain_available()
-        if ok:
-            names = set(KNOWN_KEYCHAIN_SERVICES.keys())
-            meta = self._read_meta()
-            for n, entry in meta.items():
-                if isinstance(entry, dict) and entry.get("source") == "keychain":
-                    names.add(str(n))
-            for (src, n) in self._cache.keys():
-                if src == "keychain":
-                    names.add(n)
-            for name in names:
-                _add(self._read_keychain(name))
+        keychain_names: set[str] = set()
+        meta = self._read_meta()
+        for n, entry in meta.items():
+            if isinstance(entry, dict) and entry.get("source") == "keychain":
+                keychain_names.add(str(n))
+        for (src, n) in self._cache.keys():
+            if src == "keychain":
+                keychain_names.add(n)
+        for name in sorted(keychain_names):
+            cache_key = ("keychain", name)
+            if cache_key in self._cache:
+                _add(self._cache[cache_key])
+                continue
+            state, val, _reason = self._keychain_read_state(name)
+            if state == "unavailable":
+                continue
+            self._cache[cache_key] = val
+            _add(val)
         for (src, _n), v in self._cache.items():
             if src == "env":
                 _add(v)
@@ -564,6 +601,116 @@ class LocalSecretFileBackend(SecretBackend):
 
 # 兼容旧名：默认后端即本机只读密钥文件后端
 FileSecretBackend = LocalSecretFileBackend
+
+
+# ---------- macOS Security.framework 钥匙串写入（明文不进子进程 argv） ----------
+_SECURITY_FRAMEWORK_LOCK = threading.Lock()
+_SECURITY_FRAMEWORK: Any | None = None
+_SECURITY_FRAMEWORK_ERROR: str | None = None
+
+ERR_SEC_DUPLICATE_ITEM = -25299
+
+
+def _load_security_framework():
+    """惰性加载 Security.framework 并配置所用 C 函数签名。"""
+    global _SECURITY_FRAMEWORK, _SECURITY_FRAMEWORK_ERROR
+    if _SECURITY_FRAMEWORK is not None:
+        return _SECURITY_FRAMEWORK
+    with _SECURITY_FRAMEWORK_LOCK:
+        if _SECURITY_FRAMEWORK is not None:
+            return _SECURITY_FRAMEWORK
+        if sys.platform != "darwin":
+            _SECURITY_FRAMEWORK_ERROR = "当前系统不是 macOS"
+            raise SecretStoreUnavailableError("系统钥匙串不可用：%s" % _SECURITY_FRAMEWORK_ERROR)
+        try:
+            import ctypes
+
+            lib = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
+            c_void_p = ctypes.c_void_p
+            c_char_p = ctypes.c_char_p
+            c_uint32 = ctypes.c_uint32
+
+            lib.SecKeychainOpen.argtypes = [c_char_p, ctypes.POINTER(c_void_p)]
+            lib.SecKeychainOpen.restype = ctypes.c_int32
+            lib.SecKeychainAddGenericPassword.argtypes = [
+                c_void_p,
+                c_uint32,
+                c_char_p,
+                c_uint32,
+                c_char_p,
+                c_uint32,
+                c_char_p,
+                ctypes.POINTER(c_void_p),
+            ]
+            lib.SecKeychainAddGenericPassword.restype = ctypes.c_int32
+            lib.SecKeychainFindGenericPassword.argtypes = [
+                c_void_p,
+                c_uint32,
+                c_char_p,
+                c_uint32,
+                c_char_p,
+                ctypes.POINTER(c_uint32),
+                ctypes.POINTER(c_void_p),
+                ctypes.POINTER(c_void_p),
+            ]
+            lib.SecKeychainFindGenericPassword.restype = ctypes.c_int32
+            lib.SecKeychainItemModifyAttributesAndData.argtypes = [c_void_p, c_void_p, c_uint32, c_char_p]
+            lib.SecKeychainItemModifyAttributesAndData.restype = ctypes.c_int32
+            lib.SecKeychainItemFreeContent.argtypes = [c_void_p, c_void_p]
+            lib.SecKeychainItemFreeContent.restype = ctypes.c_int32
+        except Exception as e:  # noqa: BLE001
+            _SECURITY_FRAMEWORK_ERROR = "无法加载 Security.framework（%s）" % type(e).__name__
+            raise SecretStoreUnavailableError("系统钥匙串不可用：%s" % _SECURITY_FRAMEWORK_ERROR)
+        _SECURITY_FRAMEWORK = lib
+        return lib
+
+
+def _keychain_framework_write(service: str, account: str, password: str, keychain_path: str | None = None) -> int:
+    """用 Security.framework 新增/更新通用密码条目；返回 OSStatus（0 成功）。明文不进 argv。"""
+    import ctypes
+
+    lib = _load_security_framework()
+    keychain_ref = ctypes.c_void_p()
+    keychain_arg = None
+    if keychain_path:
+        status = lib.SecKeychainOpen(str(keychain_path).encode("utf-8"), ctypes.byref(keychain_ref))
+        if status != 0:
+            return int(status)
+        keychain_arg = keychain_ref
+    svc = service.encode("utf-8")
+    acct = account.encode("utf-8")
+    pw = password.encode("utf-8")
+    item_ref = ctypes.c_void_p()
+    status = int(
+        lib.SecKeychainAddGenericPassword(
+            keychain_arg, len(svc), svc, len(acct), acct, len(pw), pw, ctypes.byref(item_ref)
+        )
+    )
+    if status != ERR_SEC_DUPLICATE_ITEM:
+        return status
+    # 已存在：查找条目并更新密码数据
+    pw_len = ctypes.c_uint32()
+    pw_data = ctypes.c_void_p()
+    found_ref = ctypes.c_void_p()
+    fstatus = int(
+        lib.SecKeychainFindGenericPassword(
+            keychain_arg,
+            len(svc),
+            svc,
+            len(acct),
+            acct,
+            ctypes.byref(pw_len),
+            ctypes.byref(pw_data),
+            ctypes.byref(found_ref),
+        )
+    )
+    if fstatus != 0:
+        return fstatus
+    try:
+        return int(lib.SecKeychainItemModifyAttributesAndData(found_ref, None, len(pw), pw))
+    finally:
+        if pw_data.value:
+            lib.SecKeychainItemFreeContent(None, pw_data)
 
 
 class InMemorySecretBackend(SecretBackend):

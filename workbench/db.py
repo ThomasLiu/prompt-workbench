@@ -219,7 +219,7 @@ def _seed_defaults(conn: sqlite3.Connection) -> None:
                     json.dumps(defaults, ensure_ascii=False),
                     json.dumps(backend, ensure_ascii=False),
                     None,
-                    "external",
+                    "external" if backend_kind == "paid_imagegen" else "file",
                     ts,
                     ts,
                 ),
@@ -264,8 +264,8 @@ def migrate(settings: Settings) -> list[int]:
                     pass
                 raise
             applied.append(version)
-        if 3 in applied:
-            _backfill_secret_columns(conn)
+        # 幂等回填：每次 migrate 都重跑，避免 003 版本已记录但回填未完成时永久跳过
+        _backfill_secret_columns(conn)
         conn.execute("PRAGMA foreign_keys=ON")
         _seed_defaults(conn)
     finally:
