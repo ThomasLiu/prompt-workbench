@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>提示词工作台</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header id="topbar">
+    <div class="brand">提示词工作台 <span id="app-version"></span></div>
+    <div id="budget-bar" class="budget-bar">预算：—</div>
+    <div id="status-badges" class="badges"></div>
+    <button id="kill-btn" class="danger" title="紧急停用付费生图">紧急停用</button>
+  </header>
+  <div id="banner" class="banner hidden"></div>
+  <div id="layout">
+    <nav id="sidebar">
+      <button data-view="prompts">提示词库</button>
+      <button data-view="history">生成历史</button>
+      <button data-view="img2prompt">反推提示词</button>
+      <button data-view="models">模型配置</button>
+      <button data-view="settings">系统设置</button>
+    </nav>
+    <main id="main"><div class="loading">加载中…</div></main>
+  </div>
+  <div id="modal-root"></div>
+  <div id="toast" class="toast hidden"></div>
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>
