@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from typing import Any
 
@@ -12,9 +13,10 @@ from ..db import tx
 from ..util import now_iso, today_str
 from . import images as images_svc
 from . import models as models_svc
+from . import quota as quota_svc
 from .audit import audit_event
 
-PRIMARY_PROVIDER = "minimax"
+PRIMARY_PROVIDER = "minimax"  # 仅用于可选付费后端的诊断兼容；不参与工作台限额与提交判断
 
 
 def _loads(text: str | None, default: Any) -> Any:
@@ -189,17 +191,6 @@ def _resolve_prompt_version(
     }
 
 
-def _snapshot_budget(snap: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "budget": snap.get("budget_summary") or {},
-        "kill_active": bool(snap.get("kill_active")),
-        "kill_reason": snap.get("kill_reason"),
-        "hard_stops": snap.get("hard_stops") or {},
-        "breakers": snap.get("breakers") or {},
-        "stale": bool(snap.get("stale")),
-    }
-
-
 def _paid_bot(model: dict[str, Any]) -> str:
     return str((model.get("backend_config") or {}).get("paid_bot") or "bot-12")
 
@@ -213,17 +204,34 @@ def prepare_generation(
     version_id: int | None = None,
     positive: str | None = None,
     negative: str | None = None,
-    model_key: str,
+    model_key: str | None = None,
     params: dict[str, Any] | None = None,
     n: int | None = None,
     mode: str | None = None,
     ref_upload_ids: list[int] | None = None,
     raw_passthrough: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    mrow = models_svc.get_model_row(conn, model_key)
-    model = models_svc.parse_model_row_raw(mrow)
-    if not model["enabled"]:
-        raise conflict("model_disabled", "模型已停用：%s" % model_key, {"model_key": model_key})
+    raw_params = params if isinstance(params, dict) else {}
+    requested_mode = mode or raw_params.get("mode")
+    if requested_mode is None and model_key:
+        # 模型 default_params.mode 先参与能力解析（显式 model_key 时可预读；未传 mode 时不被误判为 t2i）
+        mrow = conn.execute("SELECT * FROM model_configs WHERE key=?", (model_key,)).fetchone()
+        if mrow is not None:
+            probe_model = models_svc.parse_model_row_raw(mrow)
+            default_mode = (probe_model.get("default_params") or {}).get("mode")
+            if isinstance(default_mode, str) and default_mode:
+                requested_mode = default_mode
+    mode_hint = str(requested_mode or "t2i")
+    capability = "edit" if mode_hint == "edit" else "t2i"
+    # 未显式指定 model_key 时按能力指派 → 默认模型解析（生图 t2i / 改图 edit）
+    model = models_svc.resolve_capability_model(
+        conn,
+        capability,
+        explicit_key=model_key or None,
+        secrets=settings.secrets,
+        require_secret=True,
+    )
+    model_key = str(model["key"])
     if model["backend_kind"] == "paid_imagegen":
         prov = model.get("provider") or (model["backend_config"] or {}).get("provider") or "auto"
         if prov != "auto":
@@ -234,7 +242,7 @@ def prepare_generation(
             )
 
     pv = _resolve_prompt_version(conn, prompt_id=prompt_id, version_id=version_id, positive=positive, negative=negative)
-    merged, n_final = models_svc.merge_and_validate_params(model, params or {}, n=n, raw_passthrough=raw_passthrough)
+    merged, n_final = models_svc.merge_and_validate_params(model, raw_params, n=n, raw_passthrough=raw_passthrough)
     if n_final > settings.max_n:
         raise unprocessable(
             "validation_error",
@@ -243,7 +251,15 @@ def prepare_generation(
         )
 
     caps = model["capabilities"]
-    mode_final = str(mode or merged.get("mode") or "t2i")
+    if model["backend_kind"] not in models_svc.IMAGE_BACKEND_KINDS or not (
+        (caps.get("modes") or [])
+    ):
+        raise unprocessable(
+            "capability_mismatch",
+            "模型『%s』不支持生图/改图能力" % models_svc.model_display(model),
+            {"model_key": model_key, "capabilities": caps},
+        )
+    mode_final = str(mode or merged.get("mode") or requested_mode or "t2i")
     if mode_final not in ("t2i", "edit"):
         raise unprocessable("validation_error", "mode 只能是 t2i 或 edit")
     if mode_final not in (caps.get("modes") or []):
@@ -277,7 +293,7 @@ def prepare_generation(
         if ref_ids:
             raise unprocessable("validation_error", "t2i 模式不应携带 ref_upload_ids")
 
-    # ---- 估价 ----
+    # ---- 估价（只用本地估价 / 可选付费后端 dry-run 估价；不读取其预算/白名单/硬停状态）----
     warnings: list[str] = []
     backend = model["backend_config"] or {}
     provider: str | None = None
@@ -312,32 +328,16 @@ def prepare_generation(
         unit_cost = models_svc.http_json_unit_cost(model, merged)
         provider = str(backend.get("provider") or "http_json")
         model_name = str(backend.get("model") or model.get("model_name") or model_key)
-        for sname in models_svc.secret_names_in_config(backend):
-            if not settings.secrets.configured(sname):
-                warnings.append("未配置密钥 %s（执行时将失败）" % sname)
     elif model["backend_kind"] == "comfyui":
         provider = "comfyui"
         model_name = str(model.get("model_name") or model_key)
     else:
         raise unprocessable("model_config_invalid", "未知后端类型")
 
+    if not math.isfinite(unit_cost) or unit_cost < 0:
+        unit_cost = 0.0
+    unit_cost = round(unit_cost, 4)
     est_total = round(unit_cost * n_final, 4)
-    snap = paid.snapshot()
-    if snap.get("error"):
-        warnings.append("paid 状态获取异常：%s" % snap["error"])
-    if snap.get("kill_active"):
-        warnings.append("KILL 已启用：%s" % (snap.get("kill_reason") or ""))
-    hard_stops = snap.get("hard_stops") or {}
-    if model["backend_kind"] == "paid_imagegen":
-        if PRIMARY_PROVIDER in hard_stops:
-            warnings.append("主通道 minimax 硬停中，提交将被拦截")
-        if "seedream" in hard_stops:
-            warnings.append("Seedream 兜底当前硬停，MiniMax 失败 ≥3 次后将无法兜底")
-        brk = (snap.get("breakers") or {}).get(PRIMARY_PROVIDER) or {}
-        if brk.get("state") == "open":
-            warnings.append("MiniMax 断路器当前 open，可能被拦截（exit 16）")
-        elif brk.get("state") == "half_open":
-            warnings.append("MiniMax 断路器 half-open（探针中）")
 
     return {
         "model": model,
@@ -358,14 +358,13 @@ def prepare_generation(
         "unit_cost_cny": unit_cost,
         "est_total_cny": est_total,
         "warnings": warnings,
-        "snapshot": snap,
     }
 
 
 def estimate_generation(conn: sqlite3.Connection, settings: Settings, paid, body: dict[str, Any]) -> dict[str, Any]:
     model_key = body.get("model_key")
-    if not model_key or not isinstance(model_key, str):
-        raise unprocessable("validation_error", "model_key 必填")
+    if model_key is not None and not isinstance(model_key, str):
+        raise unprocessable("validation_error", "model_key 必须是字符串")
     prep = prepare_generation(
         conn,
         settings,
@@ -392,111 +391,14 @@ def estimate_generation(conn: sqlite3.Connection, settings: Settings, paid, body
         "dry_run": prep["model"]["backend_kind"] == "paid_imagegen",
         "cached_possible": False,
         "warnings": prep["warnings"],
-        "budget_snapshot": _snapshot_budget(prep["snapshot"]),
+        "quota": quota_svc.quota_status(conn),
+        "quota_block": quota_svc.quota_block_for_spend(conn, prep["est_total_cny"]),
     }
 
 
-def _http_model_spent(conn: sqlite3.Connection, model_key: str) -> tuple[float, float]:
-    today = today_str()
-    total = conn.execute(
-        "SELECT COALESCE(SUM(i.cost_cny), 0) AS s FROM generation_items i JOIN generations g ON g.id=i.generation_id WHERE g.model_key=?",
-        (model_key,),
-    ).fetchone()["s"]
-    day = conn.execute(
-        "SELECT COALESCE(SUM(i.cost_cny), 0) AS s FROM generation_items i JOIN generations g ON g.id=i.generation_id "
-        "WHERE g.model_key=? AND substr(g.created_at, 1, 10)=?",
-        (model_key, today),
-    ).fetchone()["s"]
-    return float(day or 0), float(total or 0)
-
-
-def _pre_submit_checks(conn: sqlite3.Connection, prep: dict[str, Any], body: dict[str, Any]) -> None:
-    model = prep["model"]
-    snap = prep["snapshot"]
-    est = prep["est_total_cny"]
-    if snap.get("kill_active"):
-        raise conflict(
-            "blocked_kill",
-            "KILL 已启用（%s），不能提交新生成" % (snap.get("kill_reason") or ""),
-            {"reason": snap.get("kill_reason")},
-        )
-    if model["backend_kind"] == "paid_imagegen":
-        hard = snap.get("hard_stops") or {}
-        if PRIMARY_PROVIDER in hard:
-            info = hard.get(PRIMARY_PROVIDER) or {}
-            raise conflict(
-                "blocked_hardstop",
-                "主通道 minimax 硬停中：%s" % (info.get("reason") or info.get("code") or "hardstop"),
-                {"provider": PRIMARY_PROVIDER, "hard_stop": info},
-            )
-        bs = snap.get("budget_summary") or {}
-        total_used, total_cap = bs.get("total_used"), bs.get("total_cap")
-        daily_used, daily_cap = bs.get("daily_used"), bs.get("daily_cap")
-        if total_cap is not None and total_used is not None and float(total_used) + est > float(total_cap) + 1e-9:
-            raise conflict(
-                "blocked_budget",
-                "总额度不足：已用 ¥%.4f / 上限 ¥%s，本次预估 ¥%.4f" % (float(total_used), total_cap, est),
-                {"scope": "total", "total_used": total_used, "total_cap": total_cap, "est_total_cny": est},
-            )
-        if daily_cap is not None and daily_used is not None and float(daily_used) + est > float(daily_cap) + 1e-9:
-            raise conflict(
-                "blocked_budget",
-                "今日额度不足：已用 ¥%.4f / 上限 ¥%s，本次预估 ¥%.4f" % (float(daily_used), daily_cap, est),
-                {"scope": "daily", "daily_used": daily_used, "daily_cap": daily_cap, "est_total_cny": est},
-            )
-        bot = _paid_bot(model)
-        pb = (bs.get("per_bot") or {}).get(bot)
-        if isinstance(pb, dict):
-            bd_used, bd_cap = pb.get("daily_used"), pb.get("daily_cap")
-            bt_used, bt_cap = pb.get("total_used"), pb.get("total_cap")
-            if bd_cap is not None and bd_used is not None and float(bd_used) + est > float(bd_cap) + 1e-9:
-                raise conflict(
-                    "blocked_budget",
-                    "bot %s 今日额度不足：已用 ¥%.4f / 上限 ¥%s" % (bot, float(bd_used), bd_cap),
-                    {"scope": "per_bot_daily", "bot": bot, "daily_used": bd_used, "daily_cap": bd_cap},
-                )
-            if bt_cap is not None and bt_used is not None and float(bt_used) + est > float(bt_cap) + 1e-9:
-                raise conflict(
-                    "blocked_budget",
-                    "bot %s 总额度不足：已用 ¥%.4f / 上限 ¥%s" % (bot, float(bt_used), bt_cap),
-                    {"scope": "per_bot_total", "bot": bot, "total_used": bt_used, "total_cap": bt_cap},
-                )
-        threshold = bs.get("approval_threshold_cny")
-        if threshold is None:
-            threshold = 0.5
-        if prep["unit_cost_cny"] > float(threshold) + 1e-9 and not body.get("approval_id"):
-            raise conflict(
-                "blocked_approval",
-                "单张预估 ¥%.4f 超过审批阈值 ¥%s，需要 approval_id" % (prep["unit_cost_cny"], threshold),
-                {"unit_cost_cny": prep["unit_cost_cny"], "threshold": threshold},
-            )
-    else:
-        backend = model["backend_config"] or {}
-        _d = backend.get("daily_cap_cny")
-        _t = backend.get("total_cap_cny")
-        _s = backend.get("single_max_cny")
-        daily_cap = 10.0 if _d is None or _d == "" else float(_d)
-        total_cap = 50.0 if _t is None or _t == "" else float(_t)
-        single_cap = 1.0 if _s is None or _s == "" else float(_s)
-        day_spent, total_spent = _http_model_spent(conn, prep["model_key"])
-        if prep["unit_cost_cny"] > single_cap + 1e-9:
-            raise conflict(
-                "blocked_budget",
-                "单张预估 ¥%.4f 超过该模型单张上限 ¥%.4f" % (prep["unit_cost_cny"], single_cap),
-                {"scope": "single_max", "unit_cost_cny": prep["unit_cost_cny"], "single_max_cny": single_cap},
-            )
-        if day_spent + est > daily_cap + 1e-9:
-            raise conflict(
-                "blocked_budget",
-                "该模型今日额度不足：已用 ¥%.4f / 上限 ¥%.4f" % (day_spent, daily_cap),
-                {"scope": "http_json_daily", "daily_used": day_spent, "daily_cap": daily_cap},
-            )
-        if total_spent + est > total_cap + 1e-9:
-            raise conflict(
-                "blocked_budget",
-                "该模型总额度不足：已用 ¥%.4f / 上限 ¥%.4f" % (total_spent, total_cap),
-                {"scope": "http_json_total", "total_used": total_spent, "total_cap": total_cap},
-            )
+def _pre_submit_checks(conn: sqlite3.Connection, prep: dict[str, Any]) -> None:
+    """提交前统一限额预检（工作台自有账本）；不读取旧付费守卫状态。"""
+    quota_svc.check_quota_before_spend(conn, prep["est_total_cny"])
 
 
 def submit_generation(
@@ -523,8 +425,8 @@ def submit_generation(
     if prompt_id is None:
         raise unprocessable("validation_error", "prompt_id 必填")
     model_key = body.get("model_key")
-    if not model_key or not isinstance(model_key, str):
-        raise unprocessable("validation_error", "model_key 必填")
+    if model_key is not None and not isinstance(model_key, str):
+        raise unprocessable("validation_error", "model_key 必须是字符串")
     prep = prepare_generation(
         conn,
         settings,
@@ -538,7 +440,7 @@ def submit_generation(
         ref_upload_ids=body.get("ref_upload_ids") or [],
         raw_passthrough=body.get("raw_passthrough"),
     )
-    _pre_submit_checks(conn, prep, body)
+    _pre_submit_checks(conn, prep)
 
     model = prep["model"]
     snapshot = {

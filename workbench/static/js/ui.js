@@ -44,6 +44,76 @@ export function fmtCost(v) {
   return "¥" + n.toFixed(4);
 }
 
+export function fmtYuan(v) {
+  const n = Number(v || 0);
+  return "¥" + n.toFixed(2);
+}
+
+// 限额预检辅助（与服务端 blocked_quota 口径一致：已用达到上限，或 est>0 时 已用+预估 > 上限；含在途预占）
+function _num(v, fallback = 0) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+export function quotaBlockForEstimate(quota, estTotal) {
+  if (!quota || !quota.enabled) return null;
+  let est = Number(estTotal);
+  if (!Number.isFinite(est) || est < 0) est = 0;
+  const pending = _num(quota.pending_cny, 0);
+  function check(cap, baseUsed) {
+    if (cap === null || cap === undefined) return null;
+    const c = Number(cap);
+    const used = _num(baseUsed, 0) + pending;
+    if (used >= c - 1e-9 || (est > 0 && used + est > c + 1e-9)) return { used, cap: c };
+    return null;
+  }
+  const d = check(quota.daily_cny, quota.today_used_cny);
+  if (d) return { scope: "daily", title: "今日额度已用完", used: d.used, cap: d.cap, estimated: est, pending };
+  const t = check(quota.total_cny, quota.total_used_cny);
+  if (t) return { scope: "total", title: "总额度已用完", used: t.used, cap: t.cap, estimated: est, pending };
+  return null;
+}
+
+export function quotaExceededInfo(quota) {
+  if (!quota || !quota.enabled) return null;
+  const pending = _num(quota.pending_cny, 0);
+  const dailyCap = quota.daily_cny;
+  const todayUsed = _num(quota.today_used_cny, 0) + pending;
+  if (dailyCap !== null && dailyCap !== undefined && (todayUsed >= Number(dailyCap) - 1e-9 || quota.today_exceeded)) {
+    return { scope: "daily", title: "今日额度已用完", used: todayUsed, cap: Number(dailyCap), pending };
+  }
+  const totalCap = quota.total_cny;
+  const totalUsed = _num(quota.total_used_cny, 0) + pending;
+  if (totalCap !== null && totalCap !== undefined && (totalUsed >= Number(totalCap) - 1e-9 || quota.total_exceeded)) {
+    return { scope: "total", title: "总额度已用完", used: totalUsed, cap: Number(totalCap), pending };
+  }
+  return null;
+}
+
+export function quotaBlockFromError(details) {
+  if (!details) return null;
+  const scope = details.scope === "daily" ? "daily" : "total";
+  return {
+    scope,
+    title: scope === "daily" ? "今日额度已用完" : "总额度已用完",
+    used: Number(details.used || 0),
+    cap: Number(details.cap || 0),
+    pending: Number(details.pending_cny || 0),
+    estimated: details.estimated_cny !== null && details.estimated_cny !== undefined ? Number(details.estimated_cny) : null,
+  };
+}
+
+export function inlineQuotaAlert(info, onGoQuota) {
+  const pendingNote = info.pending ? `（含在途预占 ${fmtYuan(info.pending)}）` : "";
+  return h(
+    "div",
+    { class: "inline-alert", role: "alert" },
+    h("div", { style: { fontWeight: 600 } }, info.title),
+    h("div", {}, `已用 ${fmtYuan(info.used)}${pendingNote} / 额度 ${fmtYuan(info.cap)}。这次没有提交，也没有扣费。`),
+    h("div", { class: "row" }, h("button", { class: "small", type: "button", onClick: onGoQuota }, "去调整额度 →"))
+  );
+}
+
 let toastTimer = null;
 export function toast(message, kind = "info") {
   const el = document.getElementById("toast");
@@ -56,14 +126,49 @@ export function toast(message, kind = "info") {
   toastTimer = setTimeout(() => el.classList.add("hidden"), kind === "error" ? 6000 : 3200);
 }
 
-export function openModal(title, bodyEl, actions = []) {
+export function openModal(title, bodyEl, actions = [], opts = {}) {
   const root = document.getElementById("modal-root");
+  const prevFocus = document.activeElement;
   const close = () => {
     clear(root);
     document.removeEventListener("keydown", onKey);
+    try {
+      if (prevFocus && typeof prevFocus.focus === "function" && document.contains(prevFocus)) prevFocus.focus();
+    } catch (_e) {
+      /* ignore */
+    }
+    if (typeof opts.onClose === "function") {
+      try {
+        opts.onClose();
+      } catch (_e) {
+        /* ignore */
+      }
+    }
   };
+  function focusables() {
+    if (!modal) return [];
+    return Array.from(
+      modal.querySelectorAll('a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')
+    ).filter((el) => el.offsetParent !== null || el === document.activeElement);
+  }
   function onKey(e) {
-    if (e.key === "Escape") close();
+    if (e.key === "Escape") {
+      close();
+      return;
+    }
+    if (e.key === "Tab") {
+      const els = focusables();
+      if (!els.length) return;
+      const first = els[0];
+      const last = els[els.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
   }
   const footer = h("div", { class: "row", style: { justifyContent: "flex-end", marginTop: "12px" } });
   for (const act of actions) {
@@ -71,6 +176,7 @@ export function openModal(title, bodyEl, actions = []) {
       "button",
       {
         class: act.primary ? "primary" : act.danger ? "danger" : "",
+        type: "button",
         onClick: async () => {
           try {
             const keep = await act.onClick?.(close);
@@ -86,7 +192,7 @@ export function openModal(title, bodyEl, actions = []) {
   }
   const modal = h(
     "div",
-    { class: "modal" },
+    { class: "modal", role: "dialog", "aria-modal": "true" },
     h("h3", { style: { marginTop: 0 } }, title),
     bodyEl,
     footer
@@ -98,7 +204,40 @@ export function openModal(title, bodyEl, actions = []) {
   );
   clear(root).appendChild(backdrop);
   document.addEventListener("keydown", onKey);
+  try {
+    const firstInput = modal.querySelector("input, textarea, select");
+    const target = firstInput || footer.querySelector("button");
+    if (target) target.focus();
+  } catch (_e) {
+    /* ignore */
+  }
   return close;
+}
+
+export function confirmDialog(title, message, opts = {}) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (v) => {
+      if (!settled) {
+        settled = true;
+        resolve(v);
+      }
+    };
+    openModal(
+      title,
+      h("div", { class: "small" }, message),
+      [
+        { label: opts.cancelLabel || "取消", onClick: () => { finish(false); } },
+        {
+          label: opts.confirmLabel || "确认",
+          danger: !!opts.danger,
+          primary: !opts.danger,
+          onClick: () => { finish(true); },
+        },
+      ],
+      { onClose: () => finish(false) }
+    );
+  });
 }
 
 export function openLightbox(url, metaEl) {

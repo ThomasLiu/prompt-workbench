@@ -217,6 +217,7 @@ def create_app(
         "routes_chat",
         "routes_img2prompt",
         "routes_models",
+        "routes_config",
         "routes_generations",
     ):
         try:

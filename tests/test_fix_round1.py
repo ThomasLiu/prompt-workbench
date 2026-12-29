@@ -144,9 +144,88 @@ def _setup_llm(mock_http, monkeypatch, responder, usage=(120, 60)):
         return 200, {"Content-Type": "application/json"}, resp
 
     mock_http.route("/v1/messages", handler)
-    monkeypatch.setenv("ANTHROPIC_BASE_URL", mock_http.url)
-    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "mock-token-fix")
     return state
+
+
+def _configure_chat(
+    client,
+    base_url,
+    *,
+    key="chat-model",
+    token="mock-token-fix",
+    model_name="claude-sonnet-5",
+    timeout_s=60,
+    secret=True,
+    assign=True,
+):
+    r = client.post(
+        "/api/models",
+        json={
+            "key": key,
+            "display_name": "对话改写模型",
+            "backend_kind": "anthropic_proxy",
+            "enabled": True,
+            "model_name": model_name,
+            "capabilities": {"chat_rewrite": True, "img2prompt": False, "max_n": 1},
+            "params_schema": {"version": 1, "params": []},
+            "default_params": {},
+            "backend_config": {
+                "base_url": base_url,
+                "max_tokens": 1200,
+                "timeout_s": timeout_s,
+                "cost_cny_per_1k_in": 0.002,
+                "cost_cny_per_1k_out": 0.008,
+            },
+        },
+    )
+    assert r.status_code == 201, r.text
+    if secret:
+        rs = client.put("/api/models/%s/secret" % key, json={"value": token})
+        assert rs.status_code == 200, rs.text
+    if assign:
+        ra = client.put("/api/capabilities/chat_rewrite", json={"model_key": key})
+        assert ra.status_code == 200, ra.text
+    return r.json()
+
+
+def _configure_caption(client, base_url, *, key="caption-model", token="k-fix-caption", timeout_s=45, secret=True, assign=True):
+    r = client.post(
+        "/api/models",
+        json={
+            "key": key,
+            "display_name": "反推模型",
+            "backend_kind": "openai_compat",
+            "enabled": True,
+            "model_name": "qwen3-vl-plus",
+            "capabilities": {"img2prompt": True, "max_n": 1},
+            "params_schema": {"version": 1, "params": []},
+            "default_params": {},
+            "backend_config": {
+                "base_url": base_url,
+                "max_tokens": 600,
+                "timeout_s": timeout_s,
+                "temperature": 0.1,
+                "cost_cny_per_1k_in": 0.01,
+                "cost_cny_per_1k_out": 0.03,
+            },
+        },
+    )
+    assert r.status_code == 201, r.text
+    if secret:
+        rs = client.put("/api/models/%s/secret" % key, json={"value": token})
+        assert rs.status_code == 200, rs.text
+    if assign:
+        ra = client.put("/api/capabilities/img2prompt", json={"model_key": key})
+        assert ra.status_code == 200, ra.text
+    return r.json()
+
+
+def _patch_model(client, key, **backend_overrides):
+    cur = client.get("/api/models/%s" % key).json()
+    bc = dict(cur["backend_config"])
+    bc.update(backend_overrides)
+    r = client.put("/api/models/%s" % key, json={"backend_config": bc})
+    assert r.status_code == 200, r.text
 
 
 def _closed_local_port() -> int:
@@ -254,22 +333,23 @@ def test_p2_3_paid_provider_seedream_with_note_rejected(client):
 
 
 # ============================================================ P2-2
-def test_p2_2_null_caps_rejected_and_legacy_null_safe(client, wb, mock_http):
+def test_p2_2_null_caps_accepted_and_legacy_null_safe(client, wb, mock_http):
     base = _http_model_payload(mock_http.url + "/generate")
+    # 旧模型级限额字段收口：null / 缺省 = 不设限，允许保存
     for cap_key in ("daily_cap_cny", "total_cap_cny", "single_max_cny"):
-        bad = json.loads(json.dumps(base))
-        bad["key"] = "nullcap-" + cap_key
-        bad["backend_config"][cap_key] = None
-        r = client.post("/api/models", json=bad)
-        assert r.status_code == 422, (cap_key, r.text)
-        assert r.json()["error"]["code"] == "model_config_invalid"
+        ok = json.loads(json.dumps(base))
+        ok["key"] = "nullcap-" + cap_key
+        ok["backend_config"][cap_key] = None
+        r = client.post("/api/models", json=ok)
+        assert r.status_code == 201, (cap_key, r.text)
+        assert r.json()["backend_config"][cap_key] is None
     # 负值同样拒绝
     bad_neg = json.loads(json.dumps(base))
     bad_neg["key"] = "negcap"
     bad_neg["backend_config"]["daily_cap_cny"] = -1
     assert client.post("/api/models", json=bad_neg).status_code == 422
 
-    # 历史脏数据（DB 里为 null）走默认额度而不是 500
+    # 历史脏数据（DB 里为 null）不产生默认限额、不拦截提交
     _write_secret(wb, "MOCK_API_KEY", "k-null-cap")
     png = make_png(8, 8)
     mock_http.route("/generate", lambda req: (200, {}, {"data": [{"b64_json": base64.b64encode(png).decode()}]}))
@@ -284,10 +364,11 @@ def test_p2_2_null_caps_rejected_and_legacy_null_safe(client, wb, mock_http):
     conn.commit()
     conn.close()
     pid, _ = _prompt(client)
-    sub = _submit(client, pid, "p2-2-legacy", n=1, params={"size": "1K"}, model_key="fix-http")
-    assert sub.status_code == 202, sub.text
-    gen = wait_for_generation(client, sub.json()["generation_id"])
-    assert gen["status"] == "succeeded"
+    for i in range(3):
+        sub = _submit(client, pid, "p2-2-legacy-%d" % i, n=1, params={"size": "1K"}, model_key="fix-http")
+        assert sub.status_code == 202, sub.text
+        gen = wait_for_generation(client, sub.json()["generation_id"])
+        assert gen["status"] == "succeeded"
 
 
 # ============================================================ P2-4
@@ -378,6 +459,7 @@ def test_p2_5_rate_validation_and_sliding_window_throttle(wb, mock_http, monkeyp
 
 # ============================================================ P2-6
 def test_p2_6_backend_kind_change_blocked_while_generation_active(wb, mock_http):
+    _write_secret(wb, "MOCK_API_KEY", "k-switch")
     with wb.client(start_worker=False) as c:
         http_payload = _http_model_payload(mock_http.url + "/generate", key="switch-model", raw_enabled=False)
         assert c.post("/api/models", json=http_payload).status_code == 201
@@ -408,7 +490,10 @@ def test_p2_6_backend_kind_change_blocked_while_generation_active(wb, mock_http)
 # ============================================================ P2-7
 def test_p2_7_invalid_json_retry_accumulates_cost(wb, mock_http, monkeypatch):
     state = _setup_llm(mock_http, monkeypatch, lambda body, idx: "not-json")
-    with wb.client(config_patch={"aux_daily_cap_cny": 0.001}) as c:
+    with wb.client() as c:
+        _configure_chat(c, mock_http.url)
+        q = c.put("/api/system/quota", json={"enabled": True, "daily_cny": 0.001, "total_cny": None})
+        assert q.status_code == 200, q.text
         pid, _ = _prompt(c)
         tid = c.post("/api/prompts/%d/threads" % pid, json={}).json()["id"]
         r = c.post("/api/threads/%d/messages" % tid, json={"content": "改亮一点"})
@@ -422,10 +507,12 @@ def test_p2_7_invalid_json_retry_accumulates_cost(wb, mock_http, monkeypatch):
         # 每次 0.00072，重试一次应累加为 0.00144（tokens 也累加）
         assert a["cost_cny"] == pytest.approx(0.00144, abs=1e-9)
         assert a["tokens_in"] == 240 and a["tokens_out"] == 120
-        # 累计费用已超过 aux 日上限 0.001 → 下一条被 409 拦截
+        # 累计费用已超过工作台日额度 0.001 → 下一条被 409 blocked_quota 拦截
         r2 = c.post("/api/threads/%d/messages" % tid, json={"content": "再来一次"})
         assert r2.status_code == 409
-        assert r2.json()["error"]["code"] == "aux_budget_exceeded"
+        assert r2.json()["error"]["code"] == "blocked_quota"
+        assert r2.json()["error"]["details"]["scope"] == "daily"
+        assert len(state["calls"]) == 2
 
 
 # ============================================================ P2-8
@@ -436,6 +523,7 @@ def test_p2_8_chat_adopt_conflict_and_duplicate_rollback(client, wb, mock_http, 
         monkeypatch,
         lambda body, idx: json.dumps({"reply": "未改动", "positive": POSITIVE, "negative": "", "note": ""}, ensure_ascii=False),
     )
+    _configure_chat(client, mock_http.url)
     pid, v1 = _prompt(client)
     tid = client.post("/api/prompts/%d/threads" % pid, json={}).json()["id"]
     r = client.post("/api/threads/%d/messages" % tid, json={"content": "原样返回"})
@@ -474,7 +562,6 @@ def test_p2_8_chat_adopt_conflict_and_duplicate_rollback(client, wb, mock_http, 
 
 
 def test_p2_8_img2prompt_adopt_idempotent_no_extra_rows(wb, mock_http):
-    _write_secret(wb, "DASHSCOPE_API_KEY", "k-idem-1")
     calls = {"n": 0}
 
     def handler(req):
@@ -483,7 +570,8 @@ def test_p2_8_img2prompt_adopt_idempotent_no_extra_rows(wb, mock_http):
         return 200, {}, {"choices": [{"message": {"role": "assistant", "content": text}}], "usage": {"prompt_tokens": 100, "completion_tokens": 20}, "model": "qwen3-vl-plus"}
 
     mock_http.route("/compatible-mode/v1/chat/completions", handler)
-    with wb.client(config_patch={"vlm": {"base_url": mock_http.url + "/compatible-mode/v1"}}) as c:
+    with wb.client() as c:
+        _configure_caption(c, mock_http.url + "/compatible-mode/v1", token="k-idem-1")
         png = make_png(6, 6)
         up = c.post("/api/uploads", files={"file": ("a.png", png, "image/png")}, data={"purpose": "img2prompt"}).json()
         run = wait_for_run(c, c.post("/api/img2prompt", json={"upload_id": up["upload_id"], "style": "zh_natural"}).json()["run_id"])
@@ -510,8 +598,8 @@ def test_p2_8_img2prompt_adopt_idempotent_no_extra_rows(wb, mock_http):
 # ============================================================ P2-9
 def test_p2_9_llm_unavailable_leaves_no_user_row_and_next_send_single_instruction(wb, mock_http, monkeypatch):
     closed = _closed_local_port()
-    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:%d" % closed)
     with wb.client() as c:
+        _configure_chat(c, "http://127.0.0.1:%d" % closed)
         pid, _ = _prompt(c)
         tid = c.post("/api/prompts/%d/threads" % pid, json={}).json()["id"]
         r = c.post("/api/threads/%d/messages" % tid, json={"content": "把背景改蓝"})
@@ -527,6 +615,7 @@ def test_p2_9_llm_unavailable_leaves_no_user_row_and_next_send_single_instructio
                 {"reply": "把背景改为蓝色", "positive": "橘猫，蓝色背景", "negative": "", "note": ""}, ensure_ascii=False
             ),
         )
+        _patch_model(c, "chat-model", base_url=mock_http.url)
         r2 = c.post("/api/threads/%d/messages" % tid, json={"content": "把背景改蓝"})
         assert r2.status_code == 200, r2.text
         assert len(state["calls"]) == 1
@@ -539,10 +628,10 @@ def test_p2_9_llm_unavailable_leaves_no_user_row_and_next_send_single_instructio
 
 # ============================================================ P2-10
 def test_p2_10_process_run_unexpected_exception_marks_failed(wb, mock_http, monkeypatch):
-    _write_secret(wb, "DASHSCOPE_API_KEY", "k-boom")
     mock_http.route("/compatible-mode/v1/chat/completions", lambda req: (200, {}, {}))
-    monkeypatch.setattr("workbench.services.img2prompt.make_caption_adapter", lambda settings: (_ for _ in ()).throw(RuntimeError("adapter boom")))
-    with wb.client(config_patch={"vlm": {"base_url": mock_http.url + "/compatible-mode/v1"}}) as c:
+    monkeypatch.setattr("workbench.services.img2prompt.make_caption_adapter", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("adapter boom")))
+    with wb.client() as c:
+        _configure_caption(c, mock_http.url + "/compatible-mode/v1", token="k-boom")
         png = make_png(5, 5)
         up = c.post("/api/uploads", files={"file": ("a.png", png, "image/png")}, data={"purpose": "img2prompt"}).json()
         r = c.post("/api/img2prompt", json={"upload_id": up["upload_id"], "style": "zh_natural"})
@@ -554,7 +643,6 @@ def test_p2_10_process_run_unexpected_exception_marks_failed(wb, mock_http, monk
 
 
 def test_p2_10_timeout_retry_has_no_json_retry_hint(wb, mock_http):
-    _write_secret(wb, "DASHSCOPE_API_KEY", "k-timeout-hint")
     state = {"texts": []}
 
     def slow(req):
@@ -567,9 +655,8 @@ def test_p2_10_timeout_retry_has_no_json_retry_hint(wb, mock_http):
         }
 
     mock_http.route("/compatible-mode/v1/chat/completions", slow)
-    with wb.client(
-        config_patch={"vlm": {"base_url": mock_http.url + "/compatible-mode/v1", "timeout_s": 0.1}}
-    ) as c:
+    with wb.client() as c:
+        _configure_caption(c, mock_http.url + "/compatible-mode/v1", token="k-timeout-hint", timeout_s=0.1)
         png = make_png(5, 5)
         up = c.post("/api/uploads", files={"file": ("a.png", png, "image/png")}, data={"purpose": "img2prompt"}).json()
         run = wait_for_run(
@@ -689,13 +776,12 @@ def test_p2_15_http_json_missing_secret_zero_request(client, wb, mock_http):
     mock_http.route("/generate", lambda req: (200, {}, {"data": []}))
     pid, _ = _prompt(client)
     sub = _submit(client, pid, "p2-15-nosecret", n=1, params={"size": "1K"}, model_key="nosecret-http")
-    assert sub.status_code == 202, sub.text
-    gen = wait_for_generation(client, sub.json()["generation_id"])
-    it = gen["items"][0]
-    assert it["status"] == "failed"
-    assert it["error_code"] == "E_SECRET_MISSING"
-    assert "未配置密钥" in (it["error_message"] or "")
-    assert "MOCK_API_KEY" in (it["error_message"] or "")
+    # 无密钥：提交前明确中文错误、不建批次、不发任何网络请求
+    assert sub.status_code == 409, sub.text
+    err = sub.json()["error"]
+    assert err["code"] == "model_secret_missing"
+    assert "还没配置密钥" in err["message"] and "MOCK_API_KEY" in err["message"]
+    assert client.get("/api/generations?prompt_id=%d" % pid).json() == []
     assert [r for r in mock_http.requests if r["path_only"] == "/generate"] == []
 
 

@@ -16,9 +16,6 @@ I2P_POSITIVE = "雨夜老城区巷子，青石板路，暖黄灯笼，远处雾�
 def test_full_offline_chain(wb, fake_dir, mock_http, monkeypatch):
     png = make_png(24, 18, (200, 120, 40))
     secret = "e2e-dashscope-secret-123"
-    sec_path = wb.home / "secrets.env"
-    sec_path.write_text("DASHSCOPE_API_KEY=%s\n" % secret, encoding="utf-8")
-    os.chmod(str(sec_path), 0o600)
 
     def vlm(req):
         body = json.loads(req["body"].decode())
@@ -35,7 +32,35 @@ def test_full_offline_chain(wb, fake_dir, mock_http, monkeypatch):
 
     mock_http.route("/compatible-mode/v1/chat/completions", vlm)
 
-    with wb.client(config_patch={"vlm": {"base_url": mock_http.url + "/compatible-mode/v1"}}) as c:
+    with wb.client() as c:
+        # 模型与密钥走系统配置页接口：openai_compat 支持反推提示词
+        mr = c.post(
+            "/api/models",
+            json={
+                "key": "e2e-caption",
+                "display_name": "端到端反推模型",
+                "backend_kind": "openai_compat",
+                "model_name": "qwen3-vl-plus",
+                "enabled": True,
+                "capabilities": {"img2prompt": True},
+                "params_schema": {"version": 1, "params": []},
+                "default_params": {},
+                "backend_config": {
+                    "base_url": mock_http.url + "/compatible-mode/v1",
+                    "max_tokens": 600,
+                    "timeout_s": 45,
+                    "temperature": 0.1,
+                    "cost_cny_per_1k_in": 0.01,
+                    "cost_cny_per_1k_out": 0.03,
+                },
+            },
+        )
+        assert mr.status_code == 201, mr.text
+        sr = c.put("/api/models/e2e-caption/secret", json={"value": secret})
+        assert sr.status_code == 200, sr.text
+        assert secret not in sr.text
+        cap = c.put("/api/capabilities/img2prompt", json={"model_key": "e2e-caption"})
+        assert cap.status_code == 200, cap.text
         # 1) 新建提示词 v1
         r = c.post("/api/prompts", json={"title": "雨夜霓虹猫", "tags": ["实验", "近景"], "positive": ORIGINAL, "note": "初稿"})
         assert r.status_code == 201, r.text
@@ -117,14 +142,17 @@ def test_full_offline_chain(wb, fake_dir, mock_http, monkeypatch):
         assert new_detail["head_version"]["source"] == "img2prompt"
         assert new_detail["head_version"]["source_ref_id"] == str(run["run_id"])
 
-        # 9) 前端静态资源可访问（六分区前端已打包在 static/）
+        # 9) 前端静态资源可访问（四分区前端已打包在 static/）
         idx = c.get("/")
         assert idx.status_code == 200 and "提示词工作台" in idx.text
         appjs = c.get("/static/app.js")
         assert appjs.status_code == 200 and "renderPromptDetail" in appjs.text
-        for mod in ("prompts.js", "img2prompt.js", "models.js", "history.js", "settings.js"):
+        for mod in ("prompts.js", "img2prompt.js", "config.js", "history.js"):
             assert c.get("/static/js/views/" + mod).status_code == 200, mod
-        assert "提示词库" in idx.text and "反推提示词" in idx.text and "模型配置" in idx.text and "系统设置" in idx.text
+        assert c.get("/static/js/views/models.js").status_code == 404
+        assert c.get("/static/js/views/settings.js").status_code == 404
+        assert "提示词库" in idx.text and "反推提示词" in idx.text and "系统配置" in idx.text
+        assert "quota-bar" in idx.text and "budget-bar" not in idx.text
 
         # 10) 日志不含 prompt 正文/密钥；审计不含正文
         log_text = (wb.home / "logs" / "workbench.log").read_text(encoding="utf-8")

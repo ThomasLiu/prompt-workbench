@@ -46,6 +46,16 @@ _ALLOWED_DETAIL_KEYS = {
     "field",
     "fields",
     "secret_names",
+    "secret_name",
+    "capability",
+    "backend_kind",
+    "ok",
+    "scope",
+    "used",
+    "cap",
+    "estimated_cny",
+    "daily_cny",
+    "total_cny",
 }
 
 

@@ -1,6 +1,18 @@
 // 反推提示词页：上传（隐私声明）→ 三档风格 → 异步 run 轮询 → 草稿编辑 → adopt 新提示词/追加版本 → 历史。
 import { api, fmtErr } from "../api.js";
-import { h, clear, fmtTime, fmtCost, toast, openModal, STYLE_LABELS } from "../ui.js";
+import {
+  h,
+  clear,
+  fmtTime,
+  fmtCost,
+  fmtYuan,
+  toast,
+  openModal,
+  STYLE_LABELS,
+  quotaExceededInfo,
+  quotaBlockFromError,
+  inlineQuotaAlert,
+} from "../ui.js";
 
 export async function renderImg2Prompt(root, ctx) {
   const state = {
@@ -12,6 +24,9 @@ export async function renderImg2Prompt(root, ctx) {
     pollTimer: null,
     busy: false,
     unmounted: false,
+    cap: null,
+    quota: null,
+    error: null,
   };
   ctx.setCleanup(() => {
     state.unmounted = true;
@@ -19,11 +34,36 @@ export async function renderImg2Prompt(root, ctx) {
     if (state.previewUrl) URL.revokeObjectURL(state.previewUrl);
   });
 
+  async function refreshCapability() {
+    try {
+      const resp = await api("GET", "/api/capabilities");
+      const list = (resp && resp.capabilities) || [];
+      state.cap = list.find((c) => c.capability === "img2prompt") || null;
+    } catch (_e) {
+      state.cap = null;
+    }
+  }
+  async function refreshQuotaState() {
+    try {
+      if (ctx.refreshQuota) await ctx.refreshQuota();
+      state.quota = ctx.getQuota ? ctx.getQuota() : state.quota;
+    } catch (_e) {
+      /* ignore */
+    }
+  }
+
   try {
     const info = await api("GET", "/api/system/info");
     state.consentAt = info.consent?.img2prompt_at || null;
   } catch (_e) {
     /* ignore */
+  }
+  await Promise.all([refreshCapability(), refreshQuotaState()]);
+
+  function modelReady() {
+    const c = state.cap;
+    if (!c) return false;
+    return !!c.effective_model_key && !c.secret_warning && !["disabled", "missing", "incompatible"].includes(c.status);
   }
 
   const consentBox = h("div");
@@ -34,7 +74,7 @@ export async function renderImg2Prompt(root, ctx) {
   const layout = h(
     "div",
     {},
-    h("div", { class: "panel" }, h("h2", {}, "反推提示词"), h("div", { class: "small muted" }, "上传一张参考画面，由百炼 Qwen-VL 反推为可编辑提示词草稿；仅用于学习/构图/配色参考，不得复刻受版权保护的角色或冒用他人作品。")),
+    h("div", { class: "panel" }, h("h2", {}, "反推提示词"), h("div", { class: "small muted" }, "上传一张参考画面，由你在「系统配置」里选定的反推模型生成可编辑提示词草稿；仅用于学习/构图/配色参考，不得复刻受版权保护的角色或冒用他人作品。")),
     consentBox,
     uploadBox,
     resultBox,
@@ -50,7 +90,7 @@ export async function renderImg2Prompt(root, ctx) {
       h(
         "div",
         { class: "panel", style: { borderColor: "#6d5415" } },
-        h("div", { class: "small warn-text" }, "首次使用声明：图片将以 base64 发送至阿里百炼 API 进行反推；仅用于学习参考，请勿用于复刻受版权保护的角色/作品。"),
+        h("div", { class: "small warn-text" }, "首次使用声明：图片将以 base64 发送至你在系统配置中选定并启用的反推模型接口进行反推；仅用于学习参考，请勿用于复刻受版权保护的角色/作品。"),
         h(
           "div",
           { class: "row", style: { marginTop: "6px" } },
@@ -106,9 +146,9 @@ export async function renderImg2Prompt(root, ctx) {
       "div",
       { class: "row" },
       [
-        ["zh_natural", "中文自然语言（Qwen-Image/Seedream 推荐）"],
-        ["en_natural", "英文自然语言（Flux/Seedream）"],
-        ["en_tags", "英文 tag（SDXL/LoRA）"],
+        ["zh_natural", "中文自然语言（适合自然语言生图模型）"],
+        ["en_natural", "英文自然语言（适合英文自然语言生图模型）"],
+        ["en_tags", "英文 tag（适合 SDXL/LoRA）"],
       ].map(([val, label]) =>
         h(
           "label",
@@ -125,6 +165,40 @@ export async function renderImg2Prompt(root, ctx) {
       )
     );
     const extra = h("input", { placeholder: "可选补充指令，如：保留角色名以外的全部视觉细节", style: { width: "100%" } });
+    const ready = modelReady();
+    const quotaInfo = quotaExceededInfo(state.quota);
+    const alerts = h("div");
+    if (!ready) {
+      const cap = state.cap;
+      const msg = cap
+        ? cap.warning || cap.secret_warning || "还没有可用的『反推提示词』模型，请先到 系统配置 → 能力指派 选择模型。"
+        : "还没有可用的『反推提示词』模型，请先到 系统配置 → 能力指派 选择模型。";
+      const extraMsg = cap && cap.secret_warning && cap.warning ? cap.secret_warning : null;
+      alerts.appendChild(
+        h(
+          "div",
+          { class: "inline-alert" },
+          h("div", {}, msg),
+          extraMsg ? h("div", { class: "small" }, extraMsg) : null,
+          h(
+            "div",
+            { class: "row" },
+            h(
+              "button",
+              { class: "small", type: "button", onClick: () => ctx.navigate(cap && cap.secret_warning ? "#/config?tab=models" : "#/config?tab=abilities") },
+              "去系统配置 →"
+            )
+          )
+        )
+      );
+    }
+    if (quotaInfo) alerts.appendChild(inlineQuotaAlert(quotaInfo, () => ctx.navigate("#/config?tab=quota")));
+    if (state.error) alerts.appendChild(h("div", { class: "inline-alert" }, state.error));
+    const disabledReason = !ready
+      ? "没有可用的反推提示词模型"
+      : quotaInfo
+        ? "额度已用完，新操作会被拦下"
+        : "";
     clear(uploadBox).appendChild(
       h(
         "div",
@@ -148,6 +222,7 @@ export async function renderImg2Prompt(root, ctx) {
         h("h2", { style: { marginTop: "10px" } }, "2) 风格与补充指令"),
         styleSel,
         h("div", { style: { marginTop: "6px" } }, extra),
+        alerts,
         h(
           "div",
           { class: "row", style: { marginTop: "8px" } },
@@ -155,12 +230,13 @@ export async function renderImg2Prompt(root, ctx) {
             "button",
             {
               class: "primary",
-              disabled: state.busy || !state.upload,
+              disabled: state.busy || !state.upload || !ready || !!quotaInfo,
               onClick: () => startRun(extra.value.trim()),
             },
             state.busy ? "反推中…" : "反推"
           ),
-          state.style === "en_tags" ? h("span", { class: "small muted" }, "tag 语法偏 SDXL/LoRA；自动路由吃自然语言，可另存英文/中文自然语言版本") : null
+          disabledReason ? h("span", { class: "small warn-text" }, disabledReason) : null,
+          state.style === "en_tags" ? h("span", { class: "small muted" }, "tag 语法偏 SDXL/LoRA；需要自然语言描述时可另存英文/中文自然语言版本") : null
         )
       )
     );
@@ -179,8 +255,19 @@ export async function renderImg2Prompt(root, ctx) {
       toast("请先同意首次使用声明", "error");
       return;
     }
+    await refreshQuotaState();
+    if (quotaExceededInfo(state.quota)) {
+      renderUploadBox();
+      return;
+    }
+    if (!modelReady()) {
+      await refreshCapability();
+      renderUploadBox();
+      return;
+    }
     state.busy = true;
     state.run = null;
+    state.error = null;
     renderUploadBox();
     renderResult();
     try {
@@ -194,6 +281,19 @@ export async function renderImg2Prompt(root, ctx) {
       pollRun(res.run_id);
     } catch (e) {
       state.busy = false;
+      if (e.code === "blocked_quota") {
+        await refreshQuotaState();
+        state.error = null;
+        renderUploadBox();
+        return;
+      }
+      if (e.code === "model_unavailable" || e.code === "model_secret_missing" || e.code === "model_disabled") {
+        await refreshCapability();
+        state.error = null;
+        renderUploadBox();
+        return;
+      }
+      state.error = fmtErr(e);
       renderUploadBox();
       toast(fmtErr(e), "error");
     }
@@ -209,6 +309,7 @@ export async function renderImg2Prompt(root, ctx) {
         state.run = run;
         if (["succeeded", "failed"].includes(run.status)) {
           state.busy = false;
+          await refreshQuotaState();
           renderUploadBox();
           renderResult(true);
           loadHistory();

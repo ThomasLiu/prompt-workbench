@@ -31,7 +31,6 @@ TEST_DEFAULT_CONFIG: dict[str, Any] = {
     "imagegen_path": str(FAKE_SCRIPT),
     "paid_guard_path": str(FAKE_SCRIPT),
     "disable_keychain": True,
-    "aux_daily_cap_cny": 2.0,
 }
 
 _CLEAR_ENV = (

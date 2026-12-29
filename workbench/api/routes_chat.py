@@ -18,6 +18,7 @@ class ThreadCreate(BaseModel):
 class MessageCreate(BaseModel):
     content: str
     base_version_id: int | None = None
+    model_key: str | None = None
 
 
 class AdoptBody(BaseModel):
@@ -57,6 +58,7 @@ def post_message(thread_id: int, body: MessageCreate, conn=Depends(get_conn), se
         thread_id,
         body.content,
         base_version_id=body.base_version_id,
+        model_key=body.model_key,
     )
 
 

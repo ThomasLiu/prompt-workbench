@@ -1,17 +1,19 @@
-"""OpenAI 兼容端点适配器（百炼 Qwen-VL 反推 / 备选 LLM）。
+"""OpenAI 兼容端点适配器（对话改写 / 反推提示词），按工作台模型配置与密钥后端调用。
 
-- 密钥从工作台密钥库（secrets.env 0600 / Keychain / 可选 env）读取，绝不落库/落日志/返回前端。
-- 无密钥时抛 LLMError('not_configured')，不发起任何网络请求、不静默降级。
+- 模型来自 model_configs（backend_kind=openai_compat，能力含 chat_rewrite / img2prompt）。
+- 密钥经 SecretBackend 读取；未配置时抛 LLMError('not_configured')，不发起任何网络请求、不静默降级。
+- 密钥绝不落库/落日志/返回前端。
 """
 
 from __future__ import annotations
 
-import base64
 from typing import Any
 
 import httpx
 
 from ..config import Settings
+from ..secrets import SecretBackend
+from ..services.models import model_display, model_secret_names_from
 from ..util import redact
 from .base import LLMError, LLMResult
 
@@ -24,23 +26,22 @@ def chat_url(base_url: str) -> str:
 
 
 class OpenAICompatAdapter:
-    def __init__(self, settings: Settings, config_section: str = "vlm"):
+    def __init__(self, model: dict[str, Any], secrets: SecretBackend, *, settings: Settings | None = None):
+        self.model = model
+        self.secrets = secrets
         self.settings = settings
-        self.section = config_section
+        self.backend = model.get("backend_config") or {}
 
-    def _cfg(self) -> dict[str, Any]:
-        if self.section == "llm":
-            return self.settings.llm_config()
-        return self.settings.vlm_config()
-
-    def _cost(self, cfg: dict[str, Any], tokens_in: int | None, tokens_out: int | None) -> float:
-        cin = float(cfg.get("cost_cny_per_1k_in", 0.01))
-        cout = float(cfg.get("cost_cny_per_1k_out", 0.03))
+    def _cost(self, tokens_in: int | None, tokens_out: int | None) -> float:
+        cin = float(self.backend.get("cost_cny_per_1k_in", 0.01))
+        cout = float(self.backend.get("cost_cny_per_1k_out", 0.03))
         val = (int(tokens_in or 0) / 1000.0) * cin + (int(tokens_out or 0) / 1000.0) * cout
         return round(val, 6)
 
-    def _secret_name(self, cfg: dict[str, Any]) -> str:
-        return str(cfg.get("secret_name") or ("OPENAI_API_KEY" if self.section == "llm" else "DASHSCOPE_API_KEY"))
+    def _secret(self) -> tuple[str | None, str | None]:
+        names, primary = model_secret_names_from(self.model)
+        key = self.secrets.get(primary) if primary else None
+        return primary, key
 
     def chat(
         self,
@@ -51,20 +52,19 @@ class OpenAICompatAdapter:
         temperature: float | None = None,
         timeout_s: float | None = None,
     ) -> LLMResult:
-        cfg = self._cfg()
-        secret_name = self._secret_name(cfg)
-        key = self.settings.secrets.get(secret_name)
+        cfg = self.backend
+        secret_name, key = self._secret()
+        display = model_display(self.model)
         if not key:
-            prefix = "未配置百炼密钥" if self.section == "vlm" else "未配置密钥"
             raise LLMError(
                 "not_configured",
-                "%s %s（请在 $WB_HOME/secrets.env（0600）或 Keychain 配置）" % (prefix, secret_name),
+                "模型『%s』未配置密钥 %s（请在 系统配置 → 模型管理 填写密钥）" % (display, secret_name or ""),
             )
         base_url = str(cfg.get("base_url") or "").strip()
         if not base_url:
-            raise LLMError("not_configured", "未配置 %s.base_url" % self.section)
+            raise LLMError("not_configured", "模型『%s』未配置 base_url" % display)
         url = chat_url(base_url)
-        req_model = model or str(cfg.get("model") or "")
+        req_model = model or str(self.model.get("model_name") or cfg.get("model") or "")
         req_max = int(max_tokens if max_tokens is not None else cfg.get("max_tokens", 600))
         req_temp = float(temperature if temperature is not None else cfg.get("temperature", 0.1))
         timeout = float(timeout_s if timeout_s is not None else cfg.get("timeout_s", 45))
@@ -82,24 +82,24 @@ class OpenAICompatAdapter:
             with httpx.Client(timeout=timeout, follow_redirects=False) as hc:
                 resp = hc.post(url, json=body, headers=headers)
         except httpx.TimeoutException:
-            raise LLMError("timeout", "%s 请求超时（%ss）" % (self.section.upper(), timeout))
+            raise LLMError("timeout", "模型『%s』请求超时（%ss）" % (display, timeout))
         except Exception as e:  # noqa: BLE001
-            raise LLMError("unavailable", "无法连接 %s 端点：%s" % (self.section.upper(), type(e).__name__))
+            raise LLMError("unavailable", "无法连接模型『%s』端点：%s" % (display, type(e).__name__))
         if resp.status_code >= 400:
             snippet = redact(resp.text[:300], [key], 200)
             raise LLMError(
                 "unavailable",
-                "%s 端点返回 HTTP %d：%s" % (self.section.upper(), resp.status_code, snippet),
+                "模型『%s』端点返回 HTTP %d：%s" % (display, resp.status_code, snippet),
                 status=resp.status_code,
             )
         try:
             data = resp.json()
         except Exception:
-            raise LLMError("unavailable", "%s 响应不是合法 JSON" % self.section.upper())
+            raise LLMError("unavailable", "模型『%s』响应不是合法 JSON" % display)
         try:
             content = data["choices"][0]["message"]["content"]
         except Exception:
-            raise LLMError("unavailable", "%s 响应缺少 choices[0].message.content" % self.section.upper())
+            raise LLMError("unavailable", "模型『%s』响应缺少 choices[0].message.content" % display)
         if isinstance(content, list):
             content = "".join(str(b.get("text") or "") for b in content if isinstance(b, dict))
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
@@ -109,12 +109,27 @@ class OpenAICompatAdapter:
         tout_i = int(tout) if isinstance(tout, (int, float)) else None
         return LLMResult(
             text=str(content or ""),
-            provider="openai_compat:" + self.section,
+            provider="openai_compat",
             model=str(data.get("model") or req_model),
             tokens_in=tin_i,
             tokens_out=tout_i,
-            cost_cny=self._cost(cfg, tin_i, tout_i),
+            cost_cny=self._cost(tin_i, tout_i),
         )
+
+    def generate(
+        self,
+        *,
+        system: str,
+        messages: list[dict[str, Any]],
+        max_tokens: int | None = None,
+        model: str | None = None,
+        timeout_s: float | None = None,
+    ) -> LLMResult:
+        full: list[dict[str, Any]] = []
+        if system:
+            full.append({"role": "system", "content": system})
+        full.extend(messages or [])
+        return self.chat(messages=full, model=model, max_tokens=max_tokens, timeout_s=timeout_s)
 
     def caption(
         self,
@@ -127,6 +142,8 @@ class OpenAICompatAdapter:
         model: str | None = None,
         timeout_s: float | None = None,
     ) -> LLMResult:
+        import base64
+
         b64 = base64.b64encode(image_bytes).decode("ascii")
         data_url = "data:%s;base64,%s" % (mime, b64)
         messages = [
@@ -142,14 +159,21 @@ class OpenAICompatAdapter:
         return self.chat(messages=messages, model=model, max_tokens=max_tokens, timeout_s=timeout_s)
 
 
-def make_rewrite_adapter(settings: Settings):
-    kind = str(settings.llm_config().get("kind") or "anthropic_proxy")
+def make_rewrite_adapter(settings: Settings, model: dict[str, Any], secrets: SecretBackend | None = None):
+    secrets = secrets or settings.secrets
+    kind = str(model.get("backend_kind") or "")
     if kind == "openai_compat":
-        return OpenAICompatAdapter(settings, "llm")
-    from .anthropic_proxy import AnthropicProxyAdapter
+        return OpenAICompatAdapter(model, secrets, settings=settings)
+    if kind == "anthropic_proxy":
+        from .anthropic_proxy import AnthropicProxyAdapter
 
-    return AnthropicProxyAdapter(settings)
+        return AnthropicProxyAdapter(settings, model, secrets)
+    raise LLMError("not_configured", "模型『%s』不支持对话改写（%s）" % (model_display(model), kind))
 
 
-def make_caption_adapter(settings: Settings):
-    return OpenAICompatAdapter(settings, "vlm")
+def make_caption_adapter(settings: Settings, model: dict[str, Any], secrets: SecretBackend | None = None):
+    secrets = secrets or settings.secrets
+    kind = str(model.get("backend_kind") or "")
+    if kind == "openai_compat":
+        return OpenAICompatAdapter(model, secrets, settings=settings)
+    raise LLMError("not_configured", "模型『%s』不支持反推提示词（%s）" % (model_display(model), kind))
