@@ -475,3 +475,30 @@ def test_message_validation_and_draft_cited_annotations(wb, mock_http):
         assert c.get("/api/wb/folders/9999/messages").status_code == 404
         assert c.get("/api/wb/folders/9999/drafts").status_code == 404
         assert c.get("/api/wb/folders/9999/versions").status_code == 404
+
+
+def test_message_pagination_after_before_limit(wb):
+    with wb.client() as c:
+        _pid, fid = setup_folder(c)
+        ids = []
+        for i in range(5):
+            r = owner_post_message(c, fid, "第 %d 条" % (i + 1))
+            assert r.status_code == 201
+            ids.append(r.json()["message"]["id"])
+        full = c.get("/api/wb/folders/%d/messages" % fid).json()
+        assert [m["id"] for m in full["items"]] == ids
+        assert full["has_more"] is False
+        # limit：取前 N 条 + has_more
+        page = c.get("/api/wb/folders/%d/messages?limit=2" % fid).json()
+        assert [m["id"] for m in page["items"]] == ids[:2] and page["has_more"] is True
+        # after_id 增量游标
+        page2 = c.get("/api/wb/folders/%d/messages?after_id=%d&limit=2" % (fid, ids[1])).json()
+        assert [m["id"] for m in page2["items"]] == ids[2:4] and page2["has_more"] is True
+        page3 = c.get("/api/wb/folders/%d/messages?after_id=%d&limit=10" % (fid, ids[3])).json()
+        assert [m["id"] for m in page3["items"]] == ids[4:] and page3["has_more"] is False
+        # before_id：取该 id 之前最近 N 条（升序返回）
+        page4 = c.get("/api/wb/folders/%d/messages?before_id=%d&limit=2" % (fid, ids[4])).json()
+        assert [m["id"] for m in page4["items"]] == ids[2:4]
+        # limit 上限 200 不报错
+        big = c.get("/api/wb/folders/%d/messages?limit=999" % fid).json()
+        assert len(big["items"]) == 5

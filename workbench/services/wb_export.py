@@ -76,7 +76,8 @@ def build_finalized_zip(conn: sqlite3.Connection, settings: Settings, fid: int) 
     buf = io.BytesIO()
     manifest_images: list[dict[str, Any]] = []
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for seq, item in enumerate(rows, start=1):
+        for seq, item_row in enumerate(rows, start=1):
+            item = dict(item_row)
             iid = int(item["id"])
             if not item["output_rel_path"]:
                 raise not_found("产物文件已丢失", "output_not_found", {"image_id": iid})

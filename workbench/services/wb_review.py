@@ -61,7 +61,7 @@ def _decode_overlay(entry: dict[str, Any], settings: Settings) -> dict[str, Any]
     if len(data) > max_bytes:
         raise unprocessable(
             "overlay_too_large",
-            "叠加预览图超过大小上限（%d MB）" % (max_bytes // (1024 * 1024)),
+            "叠加预览图过大（超过 %d MB）" % (max_bytes // (1024 * 1024)),
             {"bytes": len(data), "max_bytes": max_bytes},
         )
     mime = sniff_image_mime(data)

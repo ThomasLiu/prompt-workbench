@@ -196,7 +196,14 @@ def _snippets_for(conn: sqlite3.Connection, ctx: dict[str, Any], fields: list[st
         sources.append(("model", "模型", str(snap.get("display_name") or gen.get("model_key") or "")))
     if "provider" in fields:
         _pid, label = images_svc.provider_info(conn, snap)
-        sources.append(("provider", "服务商", label))
+        provider_text = label
+        if snap.get("provider_config_id") is not None:
+            prow = conn.execute(
+                "SELECT name FROM provider_configs WHERE id=?", (int(snap["provider_config_id"]),)
+            ).fetchone()
+            if prow is not None and _ci_contains(prow["name"], q.lower()):
+                provider_text = str(prow["name"])
+        sources.append(("provider", "服务商", provider_text))
     folder = ctx.get("folder")
     project = ctx.get("project")
     if "project_name" in fields and project is not None:

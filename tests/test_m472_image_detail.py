@@ -255,3 +255,64 @@ def test_ac32_detail_persist_and_failed_image_actions_disabled(wb, mock_http):
     # 重启后详情一致
     with wb.client() as c2:
         assert _detail(c2, iid) == before
+
+
+def test_legacy_generation_visible_in_wb_views(wb, fake_dir):
+    """§13-4：旧 /api/generations 批次也纳入使用历史与 /api/wb 读视图（未归类、library、主人）。"""
+    import json as _json
+
+    from conftest import wait_for_generation
+
+    with wb.client() as c:
+        pid = c.post("/api/prompts", json={"title": "旧库提示词", "positive": "旧库独特正向文本 XYZ"}).json()["prompt"]["id"]
+        r = c.post(
+            "/api/generations",
+            json={"prompt_id": pid, "model_key": "auto-route", "n": 1, "params": {"size": "1.5K"}, "client_token": "legacy-wb-1"},
+        )
+        assert r.status_code == 202, r.text
+        gid = r.json()["generation_id"]
+        gen = wait_for_generation(c, gid)
+        assert gen["status"] == "succeeded"
+        iid = gen["items"][0]["id"]
+        # 图片详情（未归类）
+        d = c.get("/api/wb/images/%d" % iid)
+        assert d.status_code == 200, d.text
+        img = d.json()["image"]
+        assert img["folder"] is None and img["project"] is None
+        assert img["direct_url"] == "/i/%d" % iid
+        assert img["prompt_source"] == "library" and img["prompt_owner_finalized"] is False
+        assert img["prompt_version_label"] == "v1"
+        assert img["group"] is None and img["group_id"] is None
+        assert img["origin"]["type"] == "first"
+        assert img["batch"]["status"] == "succeeded"
+        # legacy api_params：照实记录实际发送参数（不补默认）
+        rec = img["api_params"]["recorded"]
+        assert rec["n"] == 1 and rec["mode"] == "t2i" and rec["model"]
+        byk = {it["key"]: it for it in img["api_params"]["items"]}
+        assert byk["size"]["recorded"] is True and byk["size"]["value"] == "1.5K"
+        assert byk["seed"]["recorded"] is False and byk["seed"]["display"] == "未记录"
+        assert byk["ref_image"]["display"] == "未记录"
+        # 使用历史：该旧批次回填/补插一条未归类流水
+        led = c.get("/api/wb/usage/ledger?model=auto-route").json()
+        assert led["total"] == 1
+        row = led["items"][0]
+        assert row["generation_id"] == gid and row["group_id"] is None
+        assert row["folder"] is None and row["project"] is None
+        assert row["prompt"]["source"] == "library" and row["prompt"]["version_no"] == 1
+        assert row["initiator"] == {"type": "owner", "name": "主人"}
+        assert row["unit_price_cents"] is None
+        assert row["amount_cents"] == int(round(gen["total_cost_cny"] * 100))
+        assert row["status"] == "succeeded" and row["succeeded_n"] == 1
+        # 搜索 / 全部图片（未归类） / 批次列表可见
+        assert iid in [i["id"] for i in c.get("/api/wb/search?q=旧库独特正向文本").json()["items"]]
+        assert iid in [i["id"] for i in c.get("/api/wb/images?tag=unclassified").json()["items"]]
+        assert c.get("/api/wb/generations?group_id=0").json()["total"] == 0
+        assert any(b["id"] == gid for b in c.get("/api/wb/generations").json()["items"])
+        # 汇总：未归类 · v1
+        s = c.get("/api/wb/usage/summary").json()
+        assert s["totals"]["rows"] == 1 and s["totals"]["amount_cents"] == row["amount_cents"]
+        pv = s["by_prompt_version"][0]
+        assert "未归类" in pv["label"] and pv["key"] == "none:v1"
+        # 旧接口仍可读（None-safe 不破坏）
+        old = c.get("/api/generations/%d" % gid).json()
+        assert old["prompt_id"] == pid and old["prompt_version_id"] is not None
