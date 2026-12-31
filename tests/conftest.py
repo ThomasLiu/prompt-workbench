@@ -32,6 +32,13 @@ TEST_DEFAULT_CONFIG: dict[str, Any] = {
     "imagegen_path": str(FAKE_SCRIPT),
     "paid_guard_path": str(FAKE_SCRIPT),
     "disable_keychain": True,
+    # item 472 通用工作台：测试统一走 MockDelivery / 短超时
+    "assistant_delivery_backend": "mock",
+    "assistant_delivery_timeout_s": 0.3,
+    "assistant_delivery_mock_result": "ok",
+    "assistant_delivery_mock_auto_reply": False,
+    "provider_http_timeout_s": 1.0,
+    "overlay_max_bytes": 10 * 1024 * 1024,
 }
 
 _CLEAR_ENV = (

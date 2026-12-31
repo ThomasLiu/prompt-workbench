@@ -13,6 +13,7 @@ from ..db import tx
 from ..util import now_iso, today_str
 from . import images as images_svc
 from . import models as models_svc
+from . import wb_usage as wb_usage_svc
 from .audit import audit_event
 
 PRIMARY_PROVIDER = "minimax"  # 仅用于可选付费后端的诊断兼容；不参与工作台限额与提交判断
@@ -515,6 +516,11 @@ def submit_generation(
                 {"generation_id": int(row["id"]) if row else None, "status": row["status"] if row else None},
             )
         raise
+    # 旧提示词库流程也纳入使用历史（§4.8 / D6）：批次创建后即补流水行（queued）
+    try:
+        wb_usage_svc.ledger_ensure_row(conn, gid)
+    except Exception:
+        pass
     if queue is not None:
         try:
             queue.wake()
@@ -551,6 +557,12 @@ def retry_generation(
         n = len(failed)
     else:
         n = int(old["requested_n"])
+    if old["prompt_id"] is None or old["prompt_version_id"] is None:
+        raise conflict(
+            "retry_not_supported",
+            "该批次不属于提示词库流程（由通用工作台提交），无法通过旧接口重试",
+            {"generation_id": int(gid)},
+        )
     params = _loads(old["params_json"], {})
     override = body.get("params_override")
     if override is not None:
@@ -617,6 +629,11 @@ def compute_generation_status(conn: sqlite3.Connection, gid: int) -> str:
         "UPDATE generations SET status=?, total_cost_cny=?, error_code=?, error_message=?, finished_at=? WHERE id=?",
         (new_status, total_cost, err_c, err_m, finished_at, int(gid)),
     )
+    # 使用流水钩子：同事务同步状态/张数/金额（无行则补插）
+    try:
+        wb_usage_svc.ledger_sync_batch(conn, int(gid))
+    except Exception:
+        pass
     return new_status
 
 

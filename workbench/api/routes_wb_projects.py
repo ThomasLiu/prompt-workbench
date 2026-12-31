@@ -127,4 +127,4 @@ def folder_counts(
     conn=Depends(get_conn),
     settings=Depends(get_settings),
 ):
-    return svc.folder_counts(conn, settings, fid)
+    return svc.folder_counts_response(conn, settings, fid)

@@ -36,7 +36,13 @@ def get_actor(request: Request) -> Actor:
     raw = request.headers.get("x-wb-bot")
     if raw is None:
         return Actor(kind="owner", name=OWNER_NAME)
-    name = str(raw).strip()
+    text = str(raw)
+    # Starlette 以 latin-1 解码请求头字节；若客户端按 UTF-8 发送中文 bot 名，这里回译为 UTF-8
+    try:
+        text = text.encode("latin-1").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        pass
+    name = text.strip()
     if not name or len(name) > 50 or any(ord(c) < 32 for c in name):
         raise ApiError(
             400,

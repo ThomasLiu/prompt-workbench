@@ -17,11 +17,20 @@ _INDEX_RE = re.compile(r"^([^\[]+)\[(\d+)\]$")
 
 
 class HttpJsonError(RuntimeError):
-    def __init__(self, message: str, code: str = "E_UPSTREAM", exit_code: int | None = 17, status: int | None = None):
+    def __init__(
+        self,
+        message: str,
+        code: str = "E_UPSTREAM",
+        exit_code: int | None = 17,
+        status: int | None = None,
+        *,
+        timed_out: bool = False,
+    ):
         super().__init__(message)
         self.code = code
         self.exit_code = exit_code
         self.status = status
+        self.timed_out = bool(timed_out)
 
 
 def resolve_path(data: Any, path: str | None) -> list[Any]:
@@ -122,6 +131,8 @@ def extract_image_bytes(values: list[Any], client: httpx.Client) -> list[bytes]:
         elif candidate.startswith("http://") or candidate.startswith("https://"):
             try:
                 resp = client.get(candidate, follow_redirects=True)
+            except httpx.TimeoutException:
+                raise HttpJsonError("下载生成图片超时", "E_UPSTREAM", 17, timed_out=True)
             except Exception as e:  # noqa: BLE001
                 raise HttpJsonError("下载生成图片失败: %s" % type(e).__name__)
             if resp.status_code != 200:
@@ -172,7 +183,7 @@ def execute(
             else:
                 resp = hc.request(method, str(url), headers=headers)
         except httpx.TimeoutException:
-            raise HttpJsonError("http_json 请求超时", "E_UPSTREAM", 17)
+            raise HttpJsonError("http_json 请求超时", "E_UPSTREAM", 17, timed_out=True)
         except Exception as e:  # noqa: BLE001
             raise HttpJsonError("http_json 请求失败: %s" % type(e).__name__, "E_UPSTREAM", 17)
         resp_status = resp.status_code

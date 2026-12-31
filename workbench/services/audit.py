@@ -56,6 +56,23 @@ _ALLOWED_DETAIL_KEYS = {
     "estimated_cny",
     "daily_cny",
     "total_cny",
+    # item 472 通用工作台元数据键
+    "actor",
+    "actor_type",
+    "bot",
+    "folder_id",
+    "project_id",
+    "image_id",
+    "draft_id",
+    "version_id",
+    "review_request_id",
+    "annotation_id",
+    "grant_mode",
+    "unit_price_cents",
+    "amount_cents",
+    "succeeded_n",
+    "requested_n",
+    "provider_config_id",
 }
 
 

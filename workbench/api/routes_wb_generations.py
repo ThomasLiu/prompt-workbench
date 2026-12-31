@@ -15,13 +15,13 @@ router = APIRouter(prefix="/api/wb")
 
 
 class EstimateItem(BaseModel):
-    model_key: str | None = None
-    n: int | None = None
-    params: dict[str, Any] | None = None
+    model_key: Any = None
+    n: Any = None
+    params: Any = None
 
 
 class EstimateBody(BaseModel):
-    items: list[EstimateItem] | None = None
+    items: Any = None
     prompt_source: str | None = None
     version_id: int | None = None
     draft_id: int | None = None
@@ -33,13 +33,13 @@ class EstimateBody(BaseModel):
 
 
 class SubmitItem(BaseModel):
-    model_key: str | None = None
-    n: int | None = None
-    params: dict[str, Any] | None = None
+    model_key: Any = None
+    n: Any = None
+    params: Any = None
 
 
 class SubmitBody(BaseModel):
-    items: list[SubmitItem] | None = None
+    items: Any = None
     prompt_source: str | None = None
     version_id: int | None = None
     draft_id: int | None = None
