@@ -383,39 +383,30 @@ def test_chat_no_model_or_missing_secret_no_network(wb, mock_http):
         assert c.get("/api/threads/%d/messages" % tid).json() == []
 
 
-def test_chat_quota_daily_cap_and_thread_delete(wb, mock_http, monkeypatch):
+def test_chat_no_quota_and_thread_delete(wb, mock_http, monkeypatch):
+    """去限额：有历史花费仍可正常创建 thread message；/api/system/quota 已下线；采纳后删线程版本仍在。"""
     state = _setup_llm(
         mock_http,
         monkeypatch,
         lambda body, idx: json.dumps({"reply": "ok", "positive": "p%d" % idx, "negative": "", "note": ""}),
     )
-    # 每次成本 0.00072；开启限额日额度 0.0005 → 第一条通过并记账，第二条 409 blocked_quota
     with wb.client() as c:
         _configure_chat(c, mock_http.url)
-        q = c.put("/api/system/quota", json={"enabled": True, "daily_cny": 0.0005, "total_cny": None})
-        assert q.status_code == 200, q.text
+        assert c.get("/api/system/quota").status_code == 404
+        assert c.put("/api/system/quota", json={"enabled": True, "daily_cny": 0.0005}).status_code == 404
         pid, v1 = _create_prompt(c)
         tid = _create_thread(c, pid)["id"]
         r1 = c.post("/api/threads/%d/messages" % tid, json={"content": "第一次"})
         assert r1.status_code == 200, r1.text
-        calls_after_first = len(state["calls"])
-        assert calls_after_first == 1
+        assert len(state["calls"]) == 1
+        # 第二次不再被任何额度拦截（每次成本 0.00072，远超旧限额 0.0005 也不拦）
         r2 = c.post("/api/threads/%d/messages" % tid, json={"content": "第二次"})
-        assert r2.status_code == 409
-        err2 = r2.json()["error"]
-        assert err2["code"] == "blocked_quota"
-        assert err2["details"]["scope"] == "daily"
-        assert err2["details"]["cap"] == 0.0005
-        assert err2["details"]["used"] == pytest.approx(0.00072, abs=1e-6)
-        assert "今日额度已用完" in err2["message"]
-        assert len(state["calls"]) == calls_after_first  # 被拦下，不发网络请求
-        assert len(c.get("/api/threads/%d/messages" % tid).json()) == 2
-        # 用量账本统计到了这条消息
-        st = c.get("/api/system/quota").json()
-        assert st["today_used_cny"] == pytest.approx(0.00072, abs=1e-6)
-        assert st["usage"]["today"]["chat_rewrite"] == pytest.approx(0.00072, abs=1e-6)
-        assert st["today_exceeded"] is True and st["blocked"] is True
-        assert st["blocked_scope"] == "daily"
+        assert r2.status_code == 200, r2.text
+        assert len(state["calls"]) == 2
+        assert len(c.get("/api/threads/%d/messages" % tid).json()) == 4
+        # 用量聚合只读接口不再出现在 system/info 的 quota 字段
+        info = c.get("/api/system/info").json()
+        assert "quota" not in info
         # 采纳第一条后删除线程：版本仍在
         mid = r1.json()["assistant_message"]["id"]
         ad = c.post("/api/chat/messages/%d/adopt" % mid, json={})

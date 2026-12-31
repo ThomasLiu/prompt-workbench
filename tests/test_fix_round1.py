@@ -492,8 +492,6 @@ def test_p2_7_invalid_json_retry_accumulates_cost(wb, mock_http, monkeypatch):
     state = _setup_llm(mock_http, monkeypatch, lambda body, idx: "not-json")
     with wb.client() as c:
         _configure_chat(c, mock_http.url)
-        q = c.put("/api/system/quota", json={"enabled": True, "daily_cny": 0.001, "total_cny": None})
-        assert q.status_code == 200, q.text
         pid, _ = _prompt(c)
         tid = c.post("/api/prompts/%d/threads" % pid, json={}).json()["id"]
         r = c.post("/api/threads/%d/messages" % tid, json={"content": "改亮一点"})
@@ -507,12 +505,11 @@ def test_p2_7_invalid_json_retry_accumulates_cost(wb, mock_http, monkeypatch):
         # 每次 0.00072，重试一次应累加为 0.00144（tokens 也累加）
         assert a["cost_cny"] == pytest.approx(0.00144, abs=1e-9)
         assert a["tokens_in"] == 240 and a["tokens_out"] == 120
-        # 累计费用已超过工作台日额度 0.001 → 下一条被 409 blocked_quota 拦截
+        # 去限额：累计费用不再拦截下一条（仍照常发起调用）
         r2 = c.post("/api/threads/%d/messages" % tid, json={"content": "再来一次"})
-        assert r2.status_code == 409
-        assert r2.json()["error"]["code"] == "blocked_quota"
-        assert r2.json()["error"]["details"]["scope"] == "daily"
-        assert len(state["calls"]) == 2
+        assert r2.status_code == 502
+        assert r2.json()["error"]["code"] == "llm_invalid_output"
+        assert len(state["calls"]) == 4
 
 
 # ============================================================ P2-8

@@ -15,7 +15,6 @@ from ..util import now_iso, redact, truncate
 from . import images as images_svc
 from . import models as models_svc
 from . import prompts as prompts_svc
-from . import quota as quota_svc
 from . import versions as versions_svc
 from .audit import audit_event
 from .llm_json import extract_json_object
@@ -151,7 +150,6 @@ def create_run(
         secrets=settings.secrets,
         require_secret=True,
     )
-    quota_svc.check_quota_before_spend(conn, None)
     backend = caption_model.get("backend_config") or {}
     key_name = str(caption_model["key"])
     model_name = str(caption_model.get("model_name") or backend.get("model") or key_name)

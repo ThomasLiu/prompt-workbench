@@ -399,12 +399,13 @@ def test_img2prompt_no_model_missing_key_empty_invalid_timeout(wb, mock_http):
         assert len(state5["calls"]) == 2
 
 
-def test_img2prompt_quota_and_consent(wb, mock_http):
+def test_img2prompt_no_quota_and_consent(wb, mock_http):
+    """去限额：有历史花费仍可正常创建反推运行；/api/system/quota 已下线；同意声明与脱敏保留。"""
     state = _setup_vlm(mock_http, lambda body, idx: json.dumps(ZH_JSON, ensure_ascii=False))
     with wb.client() as c:
         _configure_caption(c, mock_http.url + "/compatible-mode/v1", token="k-cap-test-123")
-        q = c.put("/api/system/quota", json={"enabled": True, "daily_cny": 0.01, "total_cny": None})
-        assert q.status_code == 200, q.text
+        assert c.get("/api/system/quota").status_code == 404
+        assert c.put("/api/system/quota", json={"enabled": True, "daily_cny": 0.01, "total_cny": None}).status_code == 404
         up = _upload(c, PNG).json()
         r1 = c.post("/api/img2prompt", json={"upload_id": up["upload_id"], "style": "zh_natural"})
         assert r1.status_code == 202
@@ -412,17 +413,13 @@ def test_img2prompt_quota_and_consent(wb, mock_http):
         assert run1["status"] == "succeeded"
         assert run1["cost_cny"] > 0.01
         assert len(state["calls"]) == 1
+        # 第二次不再被额度拦截
         r2 = c.post("/api/img2prompt", json={"upload_id": up["upload_id"], "style": "zh_natural"})
-        assert r2.status_code == 409
-        err = r2.json()["error"]
-        assert err["code"] == "blocked_quota"
-        assert err["details"]["scope"] == "daily"
-        assert err["details"]["cap"] == 0.01
-        assert err["details"]["used"] == pytest.approx(0.0126, abs=1e-6)
-        assert "今日额度已用完" in err["message"]
-        # 被拦下时未建 run、未发网络请求
-        assert len(c.get("/api/img2prompt/history").json()) == 1
-        assert len(state["calls"]) == 1
+        assert r2.status_code == 202, r2.text
+        run2 = wait_for_run(c, r2.json()["run_id"])
+        assert run2["status"] == "succeeded"
+        assert len(state["calls"]) == 2
+        assert len(c.get("/api/img2prompt/history").json()) == 2
 
         # 同意声明
         bad = c.post("/api/system/consent", json={"kind": "other", "accepted": True})
@@ -433,9 +430,8 @@ def test_img2prompt_quota_and_consent(wb, mock_http):
         assert info.status_code == 200
         ij = info.json()
         assert ij["consent"]["img2prompt_at"]
-        assert ij["definitions"]["quota"]["enabled"] is True
+        assert "quota" not in ij and "quota" not in ij["definitions"]
         m_info = [m for m in ij["models"] if m["key"] == "caption-model"][0]
         assert m_info["secret_configured"] is True
         assert m_info["masked_tail"] == "k-cap-test-123"[-4:]
         assert "k-cap-test-123" not in info.text
-        assert ij["quota"]["today_used_cny"] == pytest.approx(0.0126, abs=1e-6)

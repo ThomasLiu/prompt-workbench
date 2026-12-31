@@ -93,8 +93,8 @@ def get_generation(gid: int, conn=Depends(get_conn)):
 
 
 @router.post("/generations/{gid}/cancel")
-def cancel_generation(gid: int, conn=Depends(get_conn)):
-    return gen_svc.cancel_generation(conn, gid)
+def cancel_generation(gid: int, conn=Depends(get_conn), settings=Depends(get_settings)):
+    return gen_svc.cancel_generation(conn, gid, settings=settings)
 
 
 @router.post("/generations/{gid}/retry", status_code=202)
@@ -181,7 +181,6 @@ def reports_spend(
     return {
         "days": days,
         "since": since,
-        "quota": quota_svc.quota_status(conn),
         "workbench_usage": quota_svc.usage_by_type(conn),
         "workbench_by_model": [_row(r) for r in by_model_rows],
         "workbench_by_prompt": [_row(r) for r in by_prompt_rows],

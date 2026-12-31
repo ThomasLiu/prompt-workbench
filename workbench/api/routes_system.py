@@ -57,7 +57,7 @@ def paid_status(request: Request, force: bool = False) -> dict[str, Any]:
         **snap,
         "diagnostic_only": True,
         "optional_backend": True,
-        "note": "可选付费后端诊断；不参与工作台限额、底部额度栏与生成提交预检",
+        "note": "可选付费后端诊断信息；不参与工作台生成提交判断",
     }
 
 
@@ -79,7 +79,7 @@ async def system_kill(request: Request) -> dict[str, Any]:
         "status": snap,
         "diagnostic_only": True,
         "optional_backend": True,
-        "note": "可选付费后端控制；不参与工作台限额与提交预检",
+        "note": "可选付费后端控制；不参与工作台生成提交判断",
     }
 
 
@@ -89,7 +89,6 @@ def system_info(request: Request) -> dict[str, Any]:
     conn = connect(settings)
     try:
         from ..services import models as models_svc
-        from ..services import quota as quota_svc
 
         consent_row = conn.execute(
             "SELECT value_json, updated_at FROM app_settings WHERE key='consent_img2prompt_at'"
@@ -107,7 +106,9 @@ def system_info(request: Request) -> dict[str, Any]:
         counts = pending_counts(conn)
         models = models_svc.list_models(conn, secrets=settings.secrets)
         capabilities = models_svc.list_capabilities(conn, secrets=settings.secrets)
-        quota = quota_svc.quota_status(conn)
+        from ..services import quota as quota_svc
+
+        usage = quota_svc.usage_by_type(conn)
     finally:
         conn.close()
     gc = maintenance.gc_preview(settings)
@@ -126,11 +127,6 @@ def system_info(request: Request) -> dict[str, Any]:
             "max_n_per_generation": public["max_n_per_generation"],
             "context_turns": public["context_turns"],
             "optional_paid_imagegen_path": public["optional_paid_imagegen_path"],
-            "quota": {
-                "enabled": quota["enabled"],
-                "daily_cny": quota["daily_cny"],
-                "total_cny": quota["total_cny"],
-            },
             "optional_paid_backend": {
                 "used": any(m["enabled"] for m in optional_paid),
                 "models": optional_paid,
@@ -140,6 +136,7 @@ def system_info(request: Request) -> dict[str, Any]:
         "gc_preview": {k: v for k, v in gc.items() if k != "orphans"},
         "consent": {"img2prompt_at": consent},
         "counts": counts,
+        "usage": usage,
         "models": [
             {
                 "key": m["key"],
@@ -167,13 +164,6 @@ def system_info(request: Request) -> dict[str, Any]:
             }
             for c in capabilities
         ],
-        "quota": {
-            "enabled": quota["enabled"],
-            "daily_cny": quota["daily_cny"],
-            "total_cny": quota["total_cny"],
-            "today_used_cny": quota["today_used_cny"],
-            "total_used_cny": quota["total_used_cny"],
-        },
     }
 
 

@@ -20,6 +20,8 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from .backends import comfyui as comfyui_backend
 from .backends import http_json as http_json_backend
 from .backends import paid_imagegen as paid_backend
@@ -436,6 +438,13 @@ class GenerationQueue:
                     raw_passthrough=raw_rt,
                 )
         except Exception as exc:  # HttpJsonError / ComfyUIError / SecretMissing / 其他
+            if getattr(exc, "timed_out", False) or isinstance(exc, httpx.TimeoutException):
+                # 超时 → 不确定（可能已计费）：不自动重试，流水按 uncertain_n 记账并标待核对（§8.3）
+                return {
+                    "status": "uncertain",
+                    "error_code": "E_UPSTREAM",
+                    "error_message": "调用超时，可能已计费，请核对",
+                }
             code = getattr(exc, "code", "E_UPSTREAM") or "E_UPSTREAM"
             if code == "raw_passthrough_invalid":
                 code = "E_USAGE"
@@ -502,7 +511,7 @@ class GenerationQueue:
                             "error_message=NULL, started_at=NULL, finished_at=NULL WHERE id=?",
                             (not_before, iid),
                         )
-                        compute_generation_status(conn, gid)
+                        compute_generation_status(conn, gid, settings=settings, source="queue_requeue")
                         audit_event(
                             conn,
                             "generation_item",
@@ -546,7 +555,7 @@ class GenerationQueue:
                         )
                     else:
                         raise
-                compute_generation_status(conn, gid)
+                compute_generation_status(conn, gid, settings=settings, source="queue")
                 audit_event(
                     conn,
                     "generation_item",

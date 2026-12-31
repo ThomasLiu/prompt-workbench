@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>提示词工作台</title>
+  <link rel="stylesheet" href="/static/wb/styles/tokens.css">
+  <link rel="stylesheet" href="/static/wb/styles/base.css">
+  <link rel="stylesheet" href="/static/wb/styles/components.css">
+</head>
+<body>
+  <div id="app">
+    <header id="topbar" class="topbar"></header>
+    <div id="mobile-search" class="mobile-search" hidden></div>
+    <div id="shell" class="shell">
+      <aside id="sidenav" class="sidenav" aria-label="项目与文件夹"></aside>
+      <div id="nav-scrim" class="nav-scrim" hidden></div>
+      <main id="main" class="main" tabindex="-1"></main>
+    </div>
+    <div id="modal-root"></div>
+    <div id="toast-root" class="toast-root"></div>
+  </div>
+  <noscript>提示词工作台需要启用 JavaScript。</noscript>
+  <script type="module" src="/static/wb/app.js"></script>
+</body>
+</html>

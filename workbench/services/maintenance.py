@@ -127,6 +127,20 @@ def export_dump(settings: Settings, out_path: str | Path) -> dict[str, Any]:
             "generation_items",
             "audit_events",
             "app_settings",
+            # item 472 通用工作台新表
+            "projects",
+            "folders",
+            "setting_change_log",
+            "folder_finalized_versions",
+            "folder_drafts",
+            "folder_messages",
+            "review_requests",
+            "review_request_items",
+            "annotations",
+            "generation_groups",
+            "folder_generation_defaults",
+            "usage_ledger",
+            "provider_configs",
         ]
         dump: dict[str, Any] = {"exported_at": now_iso(), "tables": {}}
         for t in tables:

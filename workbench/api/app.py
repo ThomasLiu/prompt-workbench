@@ -9,9 +9,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -81,7 +81,7 @@ def create_app(
 
         conn = connect(settings)
         try:
-            recover_running_generations(conn)
+            recover_running_generations(conn, settings=settings)
             recover_running_runs(conn)
         finally:
             conn.close()
@@ -113,6 +113,7 @@ def create_app(
     app.state.start_worker = start_worker
     app.state.token = token or ""
     app.state.allowed_hosts = _build_allowed_hosts(settings, bind_host, bind_port, allowed_hosts)
+    app.state.wb_origin = "http://127.0.0.1:%d" % int(bind_port)
     # 非回环/通配绑定必须带 token（CLI 强制）：此时允许任意 Host（如局域网 IP），由 token 作为访问闸门
     app.state.allow_any_host_with_token = bool(token) and bind_host not in ("127.0.0.1", "localhost", "::1")
 
@@ -220,8 +221,17 @@ def create_app(
         "routes_chat",
         "routes_img2prompt",
         "routes_models",
-        "routes_config",
         "routes_generations",
+        # item 472 通用工作台（顺序：/api/wb/images/batch 先于 /api/wb/images/{iid} 匹配）
+        "routes_wb_projects",
+        "routes_wb_settings",
+        "routes_wb_chat",
+        "routes_wb_generations",
+        "routes_wb_images",
+        "routes_wb_marks",
+        "routes_wb_search",
+        "routes_wb_usage",
+        "routes_wb_providers",
     ):
         try:
             mod = __import__("workbench.api." + modname, fromlist=["router"])
@@ -232,19 +242,82 @@ def create_app(
             app.include_router(router)
 
     # ---- 静态前端 ----
+    # 新 SPA 目录固定为 workbench/static/wb/（T3 交付）；旧深色 SPA 随 T3 下线删除。
+    SPA_DIR = STATIC_DIR / "wb"
+    SPA_FALLBACK_HTML = (
+        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+        "<title>提示词工作台</title></head><body><div id=\"app\">"
+        "<p>提示词工作台</p></div></body></html>"
+    )
+
+    def _spa_response():
+        index_file = SPA_DIR / "index.html"
+        if index_file.is_file():
+            resp = FileResponse(str(index_file), media_type="text/html; charset=utf-8")
+        else:
+            # 新前端资产由 T3 交付；未合入前返回最小占位页（不含任何旧页面元素）
+            resp = HTMLResponse(SPA_FALLBACK_HTML)
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
+
     if STATIC_DIR.is_dir():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
-        @app.get("/", include_in_schema=False)
-        def index():
-            resp = FileResponse(str(STATIC_DIR / "index.html"), media_type="text/html; charset=utf-8")
-            resp.headers["Cache-Control"] = "no-cache"
-            return resp
+    @app.get("/", include_in_schema=False)
+    def index():
+        return _spa_response()
+
+    @app.get("/p/{project_id}", include_in_schema=False)
+    def page_project(project_id: str):
+        return _spa_response()
+
+    @app.get("/p/{project_id}/f/{folder_id}", include_in_schema=False)
+    def page_folder(project_id: str, folder_id: str):
+        return _spa_response()
+
+    @app.get("/p/{project_id}/f/{folder_id}/i/{image_id}", include_in_schema=False)
+    def page_image(project_id: str, folder_id: str, image_id: str):
+        return _spa_response()
+
+    @app.get("/i/{image_id}", include_in_schema=False)
+    def page_image_unfiled(image_id: str):
+        return _spa_response()
+
+    for _page_path in (
+        "/compare",
+        "/search",
+        "/images",
+        "/review",
+        "/usage",
+        "/settings/local",
+        "/config/providers",
+        "/config",
+    ):
+        app.add_api_route(
+            _page_path,
+            lambda: _spa_response(),
+            methods=["GET"],
+            include_in_schema=False,
+        )
 
     @app.get("/favicon.ico", include_in_schema=False)
     def favicon():
         from fastapi.responses import Response
 
         return Response(status_code=204)
+
+    @app.api_route(
+        "/{full_path:path}",
+        methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        include_in_schema=False,
+    )
+    def spa_fallback(full_path: str, request: Request):
+        # 未匹配的 /api/* 与 /static/* 一律 404（含已下线路由的任何方法）；其余未知 GET 路径回 SPA 首页
+        if full_path.startswith("api/") or full_path.startswith("static/") or full_path == "favicon.ico":
+            raise HTTPException(status_code=404, detail="Not Found")
+        if request.method.upper() in ("GET", "HEAD"):
+            return _spa_response()
+        raise HTTPException(status_code=404, detail="Not Found")
 
     return app

@@ -17,11 +17,20 @@ _INDEX_RE = re.compile(r"^([^\[]+)\[(\d+)\]$")
 
 
 class HttpJsonError(RuntimeError):
-    def __init__(self, message: str, code: str = "E_UPSTREAM", exit_code: int | None = 17, status: int | None = None):
+    def __init__(
+        self,
+        message: str,
+        code: str = "E_UPSTREAM",
+        exit_code: int | None = 17,
+        status: int | None = None,
+        *,
+        timed_out: bool = False,
+    ):
         super().__init__(message)
         self.code = code
         self.exit_code = exit_code
         self.status = status
+        self.timed_out = bool(timed_out)
 
 
 def resolve_path(data: Any, path: str | None) -> list[Any]:
@@ -100,7 +109,7 @@ def _decode_b64(s: str) -> bytes:
         try:
             return base64.b64decode(s)
         except Exception as e:
-            raise HttpJsonError("响应图片 base64 解码失败: %s" % type(e).__name__)
+            raise HttpJsonError("服务商返回的图片数据无法解码")
 
 
 def extract_image_bytes(values: list[Any], client: httpx.Client) -> list[bytes]:
@@ -117,19 +126,38 @@ def extract_image_bytes(values: list[Any], client: httpx.Client) -> list[bytes]:
             continue
         if candidate.startswith("data:"):
             if "," not in candidate:
-                raise HttpJsonError("data URL 格式非法")
+                raise HttpJsonError("服务商返回的图片数据格式非法")
             out.append(_decode_b64(candidate.split(",", 1)[1]))
         elif candidate.startswith("http://") or candidate.startswith("https://"):
             try:
                 resp = client.get(candidate, follow_redirects=True)
+            except httpx.TimeoutException:
+                raise HttpJsonError("下载生成图片超时", "E_UPSTREAM", 17, timed_out=True)
             except Exception as e:  # noqa: BLE001
-                raise HttpJsonError("下载生成图片失败: %s" % type(e).__name__)
+                raise HttpJsonError("下载生成图片失败（%s）" % type(e).__name__)
             if resp.status_code != 200:
-                raise HttpJsonError("下载生成图片失败: HTTP %d" % resp.status_code, status=resp.status_code)
+                raise HttpJsonError("下载生成图片失败（HTTP %d）" % resp.status_code, status=resp.status_code)
             out.append(resp.content)
         else:
             out.append(_decode_b64(candidate))
     return out
+
+
+def _human_error_value(value: Any) -> str:
+    """把服务商错误体转成可读文本（避免 Python dict repr 等黑话；F-01）。"""
+    if isinstance(value, dict):
+        for key in ("message", "msg", "error_msg", "detail", "error"):
+            v = value.get(key)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+            if isinstance(v, dict):
+                return _human_error_value(v)
+        return "未知错误"
+    if isinstance(value, str):
+        return value.strip() or "未知错误"
+    if value is None:
+        return "未知错误"
+    return str(value)
 
 
 def execute(
@@ -172,16 +200,16 @@ def execute(
             else:
                 resp = hc.request(method, str(url), headers=headers)
         except httpx.TimeoutException:
-            raise HttpJsonError("http_json 请求超时", "E_UPSTREAM", 17)
+            raise HttpJsonError("调用服务商超时", "E_UPSTREAM", 17, timed_out=True)
         except Exception as e:  # noqa: BLE001
-            raise HttpJsonError("http_json 请求失败: %s" % type(e).__name__, "E_UPSTREAM", 17)
+            raise HttpJsonError("无法连接服务商：%s" % type(e).__name__, "E_UPSTREAM", 17)
         resp_status = resp.status_code
         try:
             data = resp.json()
         except Exception:
             if resp_status >= 400:
-                raise HttpJsonError("http_json HTTP %d" % resp_status, "E_UPSTREAM", 17, resp_status)
-            raise HttpJsonError("http_json 响应不是合法 JSON", "E_UPSTREAM", 17, resp_status)
+                raise HttpJsonError("服务商返回错误（HTTP %d）" % resp_status, "E_UPSTREAM", 17, resp_status)
+            raise HttpJsonError("服务商响应格式异常（不是合法 JSON）", "E_UPSTREAM", 17, resp_status)
         response_cfg = backend.get("response") or {}
         error_path = response_cfg.get("error_path")
         if error_path:
@@ -190,15 +218,24 @@ def execute(
             if err_val not in (None, "", 0, "0", 200, "200", "OK", "ok", False):
                 msg_path = response_cfg.get("message_path")
                 msg_vals = resolve_path(data, msg_path) if msg_path else []
-                msg = str(msg_vals[0]) if msg_vals else str(err_val)
-                raise HttpJsonError("http_json 业务错误（%s）: %s" % (err_val, msg), "E_UPSTREAM", 17, resp_status)
+                msg = _human_error_value(msg_vals[0]) if msg_vals else _human_error_value(err_val)
+                raise HttpJsonError("服务商返回错误：%s" % msg, "E_UPSTREAM", 17, resp_status)
         if resp_status >= 400:
-            raise HttpJsonError("http_json HTTP %d" % resp_status, "E_UPSTREAM", 17, resp_status)
+            detail_msg = ""
+            try:
+                body = data.get("error") if isinstance(data, dict) else None
+                if body is not None:
+                    detail_msg = _human_error_value(body)
+            except Exception:
+                detail_msg = ""
+            if detail_msg and detail_msg != "未知错误":
+                raise HttpJsonError("服务商返回错误（HTTP %d）：%s" % (resp_status, detail_msg), "E_UPSTREAM", 17, resp_status)
+            raise HttpJsonError("服务商返回错误（HTTP %d）" % resp_status, "E_UPSTREAM", 17, resp_status)
         imgs_path = response_cfg.get("images_path")
         values = resolve_path(data, imgs_path)
         images = extract_image_bytes(values, hc)
         if not images:
-            raise HttpJsonError("响应中未找到图片（images_path=%s）" % imgs_path, "E_UPSTREAM", 17, resp_status)
+            raise HttpJsonError("服务商响应中未找到图片数据", "E_UPSTREAM", 17, resp_status)
         cost = http_json_unit_cost(model_cfg, params)
         return {
             "ok": True,

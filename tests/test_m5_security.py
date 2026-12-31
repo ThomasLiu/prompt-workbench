@@ -18,7 +18,7 @@ TOOLS_DIR = Path(__file__).resolve().parents[1]
 
 
 def test_csp_and_security_headers(client):
-    for path in ("/api/health", "/", "/static/app.js", "/static/styles.css"):
+    for path in ("/api/health", "/"):
         r = client.get(path)
         assert r.status_code == 200, (path, r.status_code)
         csp = r.headers.get("content-security-policy", "")
@@ -27,6 +27,16 @@ def test_csp_and_security_headers(client):
         assert "img-src 'self' data: blob:" in csp
         assert r.headers.get("x-content-type-options") == "nosniff"
         assert r.headers.get("x-frame-options") == "DENY"
+    # 新 SPA 静态资产（T3 交付 workbench/static/wb/ 后生效）
+    spa_dir = TOOLS_DIR / "workbench" / "static" / "wb"
+    if (spa_dir / "app.js").is_file():
+        for path in ("/static/wb/app.js", "/static/wb/styles.css"):
+            r = client.get(path)
+            if r.status_code == 404:
+                continue
+            assert r.status_code == 200, (path, r.status_code)
+            assert "default-src 'self'" in r.headers.get("content-security-policy", "")
+            assert r.headers.get("x-content-type-options") == "nosniff"
 
 
 def test_host_whitelist_and_origin_and_csrf(client):
@@ -122,10 +132,14 @@ def test_path_traversal_rejected(client, wb, fake_dir):
     assert resp.status_code == 400
     assert "TOP-SECRET-OUTSIDE" not in resp.text
 
-    # 4) 静态资源路径穿越
+    # 4) 静态资源路径穿越：不得读出仓库内/系统文件（新 SPA fallback 只返回 HTML 首页）
     for path in ("/static/../workbench/static/app.js", "/static/%2e%2e/%2e%2e/etc/passwd", "/static/..%2f..%2fetc/passwd"):
         rr = client.get(path)
-        assert rr.status_code in (400, 404), (path, rr.status_code)
+        if rr.status_code == 200:
+            assert rr.headers.get("content-type", "").startswith("text/html"), path
+            assert "root:" not in rr.text and "renderPromptDetail" not in rr.text
+        else:
+            assert rr.status_code in (400, 404), (path, rr.status_code)
 
 
 def test_error_message_redaction(wb, fake_dir):

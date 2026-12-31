@@ -260,6 +260,14 @@ def parse_model_row(row: sqlite3.Row | dict, *, admin: bool = False, secrets: An
         "secret_configured": secret_configured,
         "masked_tail": masked_tail,
         "last_test": last_test,
+        "provider_config_id": d.get("provider_config_id"),
+        "remote_model_id": d.get("remote_model_id"),
+        "model_source": d.get("model_source") or "manual",
+        "unit_price_cents": (
+            int(d["unit_price_cents"]) if d.get("unit_price_cents") is not None else None
+        ),
+        "price_source": d.get("price_source"),
+        "price_updated_at": d.get("price_updated_at"),
         "created_at": d.get("created_at"),
         "updated_at": d.get("updated_at"),
     }
