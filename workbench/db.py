@@ -204,8 +204,8 @@ def _seed_defaults(conn: sqlite3.Connection) -> None:
                 """INSERT INTO model_configs
                    (key, display_name, backend_kind, enabled, is_default, provider, model_name,
                     capabilities_json, params_schema_json, default_params_json, backend_config_json,
-                    secret_name, secret_source, created_at, updated_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    secret_name, secret_source, model_source, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     key,
                     display_name,
@@ -220,6 +220,7 @@ def _seed_defaults(conn: sqlite3.Connection) -> None:
                     json.dumps(backend, ensure_ascii=False),
                     None,
                     "external" if backend_kind == "paid_imagegen" else "file",
+                    "placeholder",
                     ts,
                     ts,
                 ),

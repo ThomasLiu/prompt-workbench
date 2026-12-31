@@ -14,7 +14,6 @@ from ..llm.base import LLMError
 from ..llm.openai_compat import make_rewrite_adapter
 from ..util import now_iso, redact
 from . import models as models_svc
-from . import quota as quota_svc
 from . import versions as versions_svc
 from .audit import audit_event
 from .diffing import diff_fields
@@ -277,7 +276,6 @@ def post_message(
         secrets=settings.secrets,
         require_secret=True,
     )
-    quota_svc.check_quota_before_spend(conn, None)
 
     backend = chat_model.get("backend_config") or {}
     context_turns = int(backend.get("context_turns") or settings.config.get("context_turns", 10) or 10)

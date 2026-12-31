@@ -27,3 +27,14 @@ def get_conn(request: Request):
 
 def get_queue(request: Request):
     return getattr(request.app.state, "queue", None)
+
+
+def get_origin(request: Request) -> str:
+    """服务自身回环 origin（用于对话助手投递正文中的接口地址）。"""
+    return str(getattr(request.app.state, "wb_origin", "http://127.0.0.1:8765"))
+
+
+def get_actor(request: Request):
+    from .actor import get_actor as _get_actor
+
+    return _get_actor(request)

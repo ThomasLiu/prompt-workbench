@@ -181,7 +181,6 @@ def reports_spend(
     return {
         "days": days,
         "since": since,
-        "quota": quota_svc.quota_status(conn),
         "workbench_usage": quota_svc.usage_by_type(conn),
         "workbench_by_model": [_row(r) for r in by_model_rows],
         "workbench_by_prompt": [_row(r) for r in by_prompt_rows],

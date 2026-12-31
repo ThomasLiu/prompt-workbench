@@ -406,7 +406,7 @@ def test_secret_lifecycle_no_echo_audit_log_export(client, wb, mock_http):
     assert secret1 not in one.text
     assert one.json()["secret_configured"] is True and one.json()["masked_tail"] == "9f3a"
     assert secret1 not in client.get("/api/system/info").text
-    assert secret1 not in client.get("/api/system/quota").text
+    assert client.get("/api/system/quota").status_code == 404
 
     # 更换密钥 → 尾号变化、旧值消失
     secret2 = "second-secret-value-77c1"
@@ -543,7 +543,8 @@ def test_replaceable_secret_backend(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------- 额度与用量账本
-def test_usage_aggregation_quota_status_and_spend_report(wb, mock_http, fake_dir):
+def test_usage_aggregation_and_spend_report_no_quota(wb, mock_http, fake_dir):
+    """去限额后保留只读用量聚合与花费报表（/api/system/info.usage、/api/reports/spend），无任何额度字段/路由。"""
     _mock_anthropic(mock_http)
     _mock_openai_caption(mock_http)
     with wb.client() as c:
@@ -579,80 +580,40 @@ def test_usage_aggregation_quota_status_and_spend_report(wb, mock_http, fake_dir
         i2p_cost = 0.0126
         total = round(gen_cost + chat_cost + i2p_cost, 6)
 
-        st = c.get("/api/system/quota").json()
-        required = {
-            "enabled",
-            "daily_cny",
-            "total_cny",
-            "today_used_cny",
-            "total_used_cny",
-            "today_remaining_cny",
-            "total_remaining_cny",
-            "exceeded",
-            "blocked",
-            "near_daily",
-            "near_total",
-            "has_usage",
-            "usage",
-            "updated_at",
-        }
-        assert required.issubset(st.keys())
-        assert st["enabled"] is False and st["daily_cny"] is None and st["total_cny"] is None
-        assert st["today_used_cny"] == pytest.approx(total, abs=1e-6)
-        assert st["total_used_cny"] == pytest.approx(total, abs=1e-6)
-        assert st["today_remaining_cny"] is None and st["total_remaining_cny"] is None
-        assert st["blocked"] is False and st["near_daily"] is False and st["near_total"] is False
-        assert st["has_usage"] is True
-        usage = st["usage"]
+        # 旧额度路由物理删除
+        assert c.get("/api/system/quota").status_code == 404
+        assert c.put("/api/system/quota", json={"enabled": True, "daily_cny": 0.001, "total_cny": 0.001}).status_code == 404
+
+        # /api/system/info：保留只读 usage，无 quota/definitions.quota
+        info = c.get("/api/system/info")
+        assert info.status_code == 200
+        ij = info.json()
+        assert "quota" not in ij and "quota" not in ij["definitions"]
+        usage = ij["usage"]
         assert usage["today"]["generation"] == pytest.approx(gen_cost, abs=1e-6)
         assert usage["today"]["chat_rewrite"] == pytest.approx(chat_cost, abs=1e-6)
         assert usage["today"]["img2prompt"] == pytest.approx(i2p_cost, abs=1e-6)
         assert usage["today"]["total"] == pytest.approx(total, abs=1e-6)
         assert usage["all_time"]["total"] == pytest.approx(total, abs=1e-6)
 
-        # 开启限额：日额度 略高于已用 → near_daily；总额度 2 倍 → 未接近
-        daily_cap = round(total + 0.01, 2)
-        total_cap = round(total * 2, 2)
-        q = c.put("/api/system/quota", json={"enabled": True, "daily_cny": daily_cap, "total_cny": total_cap})
-        assert q.status_code == 200, q.text
-        qj = q.json()
-        assert qj["enabled"] is True and qj["daily_cny"] == daily_cap and qj["total_cny"] == total_cap
-        assert qj["today_remaining_cny"] == pytest.approx(round(daily_cap - total, 6), abs=1e-4)
-        assert qj["total_remaining_cny"] == pytest.approx(round(total_cap - total, 6), abs=1e-4)
-        assert qj["near_daily"] is True and qj["near_total"] is False
-        assert qj["exceeded"] is False and qj["blocked"] is False
-
-        # 新额度低于今日已用：保存成功但超限标记生效
-        q2 = c.put("/api/system/quota", json={"enabled": True, "daily_cny": 0.001, "total_cny": None})
-        assert q2.status_code == 200
-        q2j = q2.json()
-        assert q2j["today_exceeded"] is True and q2j["exceeded"] is True
-        assert q2j["blocked"] is True and q2j["blocked_scope"] == "daily"
-        assert q2j["today_remaining_cny"] == 0.0
-
-        # 关闭限额：只统计不拦截
-        q3 = c.put("/api/system/quota", json={"enabled": False, "daily_cny": 0.001, "total_cny": 0.001})
-        assert q3.status_code == 200
-        assert q3.json()["blocked"] is False and q3.json()["today_used_cny"] == pytest.approx(total, abs=1e-6)
-
-        # 花费报表用工作台自有账本（无 paid budget/report 字段）
+        # 花费报表用工作台自有账本（无 paid budget/report 字段、无 quota 键）
         sj = c.get("/api/reports/spend?days=30").json()
-        assert "budget" not in sj and "report" not in sj
+        assert "budget" not in sj and "report" not in sj and "quota" not in sj
         assert sj["workbench_usage"]["today"]["chat_rewrite"] == pytest.approx(chat_cost, abs=1e-6)
-        assert sj["quota"]["total_used_cny"] == pytest.approx(total, abs=1e-6)
+        assert sj["workbench_usage"]["today"]["generation"] == pytest.approx(gen_cost, abs=1e-6)
+        assert sj["workbench_totals"]["cost_cny"] == pytest.approx(gen_cost, abs=1e-4)
 
-        # 审计有 quota.update（只记配置金额，不含密钥）
+        # 不再有 quota.update 审计
         conn = sqlite3.connect(str(wb.home / "workbench.sqlite3"))
         rows = conn.execute("SELECT detail_json FROM audit_events WHERE action='quota.update'").fetchall()
         conn.close()
-        assert len(rows) >= 3
-        assert "daily_cny" in rows[0][0]
+        assert rows == []
 
 
-def test_quota_blocks_chat_and_img2prompt_total_scope_and_old_aux_cap_ignored(wb, mock_http):
+def test_no_quota_blocks_chat_and_img2prompt_and_old_aux_cap_ignored(wb, mock_http):
+    """去限额：有历史花费仍可正常对话/反推；旧 aux 上限不生效；旧 paid 状态仅诊断。"""
     calls = _mock_anthropic(mock_http)
     cap_calls = _mock_openai_caption(mock_http)
-    # 旧 aux_daily_cap_cny 不再生效：极小值也不拦（缺省不设限）
     with wb.client(config_patch={"aux_daily_cap_cny": 0.0000001}) as c:
         assert c.post("/api/models", json=_chat_payload(key="chat-a", base_url=mock_http.url)).status_code == 201
         assert c.put("/api/models/chat-a/secret", json={"value": "chat-secret-1234"}).status_code == 200
@@ -666,34 +627,27 @@ def test_quota_blocks_chat_and_img2prompt_total_scope_and_old_aux_cap_ignored(wb
         r1 = c.post("/api/threads/%d/messages" % tid, json={"content": "第一次"})
         assert r1.status_code == 200, r1.text
         assert len(calls) == 1
-
-        # 开启总额度 0.0001（低于首条已用 0.00072）→ 对话 & 反推都被 blocked_quota(scope=total)
-        q = c.put("/api/system/quota", json={"enabled": True, "daily_cny": None, "total_cny": 0.0001})
-        assert q.status_code == 200, q.text
-        assert q.json()["blocked_scope"] == "total"
+        # 第二条照常（无任何总额度拦截）
         r2 = c.post("/api/threads/%d/messages" % tid, json={"content": "第二次"})
-        assert r2.status_code == 409
-        e2 = r2.json()["error"]
-        assert e2["code"] == "blocked_quota" and e2["details"]["scope"] == "total"
-        assert e2["details"]["cap"] == 0.0001 and e2["details"]["used"] == pytest.approx(0.00072, abs=1e-6)
-        assert "总额度已用完" in e2["message"]
-        assert len(calls) == 1  # 未发网络请求
-        assert len(c.get("/api/threads/%d/messages" % tid).json()) == 2
+        assert r2.status_code == 200, r2.text
+        assert len(calls) == 2
 
         up = c.post("/api/uploads", files={"file": ("a.png", PNG, "image/png")}, data={"purpose": "img2prompt"}).json()
         r3 = c.post("/api/img2prompt", json={"upload_id": up["upload_id"], "style": "zh_natural"})
-        assert r3.status_code == 409
-        e3 = r3.json()["error"]
-        assert e3["code"] == "blocked_quota" and e3["details"]["scope"] == "total"
-        assert "总额度已用完" in e3["message"]
-        assert cap_calls == [] and c.get("/api/img2prompt/history").json() == []
+        assert r3.status_code == 202, r3.text
+        run = wait_for_run(c, r3.json()["run_id"])
+        assert run["status"] == "succeeded"
+        assert len(cap_calls) == 1
 
-        # 旧 paid 状态（kill/hardstop）与本页额度无关： quota 状态不变、paid-status 仅诊断
-        st = c.get("/api/system/quota").json()
-        assert st["blocked"] is True and st["blocked_scope"] == "total"
+        # 旧额度路由不存在
+        assert c.get("/api/system/quota").status_code == 404
+        assert c.put("/api/system/quota", json={"enabled": True, "daily_cny": None, "total_cny": 0.0001}).status_code == 404
+        # 旧 paid 状态仅诊断，不影响工作台
+        rs = c.get("/api/system/paid-status?force=true")
+        assert rs.status_code == 200 and rs.json()["diagnostic_only"] is True
 
 
-def test_generation_secret_from_api_text_model_rejected_and_decoupling_with_quota(wb, mock_http, fake_dir):
+def test_generation_secret_from_api_text_model_rejected_and_decoupling(wb, mock_http, fake_dir):
     with wb.client() as c:
         # 文本模型不能用于生图（能力不相容）
         assert c.post("/api/models", json=_openai_payload(key="text-only", base_url=mock_http.url + "/v1", caps={"img2prompt": True, "chat_rewrite": False})).status_code == 201
@@ -706,7 +660,7 @@ def test_generation_secret_from_api_text_model_rejected_and_decoupling_with_quot
         assert r_text.json()["error"]["code"] == "capability_mismatch"
         assert c.get("/api/generations?prompt_id=%d" % pid).json() == []
 
-        # 旧付费守卫处于 kill/hardstop/budget=0 状态，但工作台开启允许额度的限额时仍正常提交
+        # 旧付费守卫处于 kill/hardstop/budget=0 状态也不影响工作台提交（去限额 + 解耦）
         fake_dir.set_behavior(
             status_override={
                 "kill": {"active": True, "reason": "manual kill"},
@@ -714,14 +668,10 @@ def test_generation_secret_from_api_text_model_rejected_and_decoupling_with_quot
             },
             budget_override={"total_used": 999.0, "total_cap": 0.0, "daily_used": 999.0, "daily_cap": 0.0},
         )
-        q = c.put("/api/system/quota", json={"enabled": True, "daily_cny": 10.0, "total_cny": 100.0})
-        assert q.status_code == 200
+        assert c.get("/api/system/quota").status_code == 404
         rs = c.get("/api/system/paid-status?force=true")
         assert rs.status_code == 200 and rs.json()["diagnostic_only"] is True
         assert rs.json()["kill_active"] is True
-        # 工作台额度状态不受旧守卫影响
-        st = c.get("/api/system/quota").json()
-        assert st["blocked"] is False and st["enabled"] is True
         sub = c.post(
             "/api/generations",
             json={"prompt_id": pid, "model_key": "auto-route", "n": 1, "params": {"size": "1.5K"}, "client_token": "dec-gen-1"},
@@ -729,11 +679,15 @@ def test_generation_secret_from_api_text_model_rejected_and_decoupling_with_quot
         assert sub.status_code == 202, sub.text
         gen = wait_for_generation(c, sub.json()["generation_id"])
         assert gen["status"] == "succeeded"
-        # 旧 kill 端点也不影响工作台限额判断
+        # 旧 kill 端点也不影响工作台提交判断（仍可继续提交）
         k = c.post("/api/system/kill", json={"reason": "test"})
         assert k.status_code == 200 and k.json()["diagnostic_only"] is True
-        st2 = c.get("/api/system/quota").json()
-        assert st2["blocked"] is False and st2["today_used_cny"] == pytest.approx(0.1531, abs=1e-4)
+        sub2 = c.post(
+            "/api/generations",
+            json={"prompt_id": pid, "model_key": "auto-route", "n": 1, "params": {"size": "1.5K"}, "client_token": "dec-gen-2"},
+        )
+        assert sub2.status_code == 202, sub2.text
+        assert wait_for_generation(c, sub2.json()["generation_id"])["status"] == "succeeded"
 
 
 # ---------------------------------------------------------------- 连通测试（新后端种类）
@@ -838,7 +792,7 @@ def test_migration_002_preserves_existing_data_and_foreign_keys(tmp_path, monkey
     conn.execute(
         "INSERT INTO generations(prompt_id,prompt_version_id,model_config_id,model_key,model_snapshot_json,"
         "prompt_positive_snapshot,params_json,mode,requested_n,task_key,status,created_at) VALUES "
-        "(1,1,1,'old-model','{}','p','{}','t2i',1,'wb/1/v1/g1','succeeded','t')"
+        "(1,1,1,'old-model','{}','p','{}','t2i',1,'wb/1/v1/g1','succeeded','2026-12-29T00:00:00+08:00')"
     )
     conn.commit()
     conn.close()
@@ -846,7 +800,7 @@ def test_migration_002_preserves_existing_data_and_foreign_keys(tmp_path, monkey
     monkeypatch.setenv("WB_HOME", str(home))
     monkeypatch.setenv("WB_DISABLE_KEYCHAIN", "1")
     settings = Settings.load(overrides={"disable_keychain": True})
-    assert migrate(settings) == [2, 3]
+    assert migrate(settings) == [2, 3, 4]
     assert migrate(settings) == []
     conn = connect(settings)
     try:
@@ -983,13 +937,14 @@ def test_assigned_model_capability_and_kind_change_reports_incompatible(client, 
     assert client.get("/api/img2prompt/history").json() == []
 
 
-def test_quota_boundary_zero_negative_estimate_and_pending(wb, mock_http):
+def test_estimate_and_submit_never_block_and_negative_clamped(wb, mock_http):
+    """去限额（AC-90）：任意预估金额/高历史花费下仍可提交建批；负单价钳到 0；无 quota_block/接口。"""
     png = make_png(6, 6)
     mock_http.route(
         "/generate",
         lambda req: (200, {"Content-Type": "application/json"}, {"data": [{"b64_json": base64.b64encode(png).decode()}]}),
     )
-    # ---- 在途预占（worker 关闭：批次停留在 queued）----
+    # ---- worker 关闭：批次停留 queued，但提交不受任何额度限制 ----
     with wb.client(start_worker=False) as c0:
         p_fee = _http_img_payload(key="fee-http", url=mock_http.url + "/generate")
         assert c0.post("/api/models", json=p_fee).status_code == 201
@@ -999,52 +954,36 @@ def test_quota_boundary_zero_negative_estimate_and_pending(wb, mock_http):
         assert c0.post("/api/models", json=p_zero).status_code == 201
         assert c0.put("/api/models/zero-http/secret", json={"value": "zero-secret-1234"}).status_code == 200
         pid = _prompt(c0)
-        assert c0.put("/api/system/quota", json={"enabled": True, "daily_cny": 0.08, "total_cny": None}).status_code == 200
         first = c0.post(
             "/api/generations",
             json={"prompt_id": pid, "model_key": "fee-http", "n": 1, "params": {"size": "1K"}, "client_token": "pend-1"},
         )
         assert first.status_code == 202, first.text
         gid1 = first.json()["generation_id"]
-        st = c0.get("/api/system/quota").json()
-        assert st["pending_cny"] == pytest.approx(0.05, abs=1e-6)
-        # 第二单：已用(0)+在途预占(0.05)+本次预估(0.05) > 0.08 → 拦截
         second = c0.post(
             "/api/generations",
             json={"prompt_id": pid, "model_key": "fee-http", "n": 1, "params": {"size": "1K"}, "client_token": "pend-2"},
         )
-        assert second.status_code == 409
-        err = second.json()["error"]
-        assert err["code"] == "blocked_quota"
-        assert err["details"]["scope"] == "daily"
-        assert err["details"]["pending_cny"] == pytest.approx(0.05, abs=1e-6)
-        assert err["details"]["recorded_used"] == 0
-        assert err["details"]["used"] == pytest.approx(0.05, abs=1e-6)
-        assert "在途预占" in err["message"]
-        # 上限降到 0.05：在途预占已占满，零估价模型也被拦（已用达到上限）
-        assert c0.put("/api/system/quota", json={"enabled": True, "daily_cny": 0.05, "total_cny": None}).status_code == 200
+        assert second.status_code == 202, second.text
         zero_sub = c0.post(
             "/api/generations",
             json={"prompt_id": pid, "model_key": "zero-http", "n": 1, "params": {"size": "1K"}, "client_token": "pend-zero"},
         )
-        assert zero_sub.status_code == 409 and zero_sub.json()["error"]["code"] == "blocked_quota"
-        # 取消排队批次 → 在途预占清零
+        assert zero_sub.status_code == 202, zero_sub.text
         assert c0.post("/api/generations/%d/cancel" % gid1).status_code == 200
-        assert c0.get("/api/system/quota").json()["pending_cny"] == 0
+        assert c0.get("/api/system/quota").status_code == 404
 
-    # ---- 已记账边界 / 零与负估价 / est>0 边界 ----
+    # ---- worker 开启：负估价钳到 0；所有提交照常成功 ----
     with wb.client() as c:
         p_neg = _http_img_payload(key="neg-http", url=mock_http.url + "/generate")
         p_neg["backend_config"]["pricing"] = {"unit_cny": -5}
         assert c.post("/api/models", json=p_neg).status_code == 201
         assert c.put("/api/models/neg-http/secret", json={"value": "neg-secret-1234"}).status_code == 200
         pid = _prompt(c)
-        # 负估价被钳到 0
         est_neg = c.post("/api/generations/estimate", json={"prompt_id": pid, "model_key": "neg-http", "n": 1, "params": {"size": "1K"}})
         assert est_neg.status_code == 200, est_neg.text
         assert est_neg.json()["unit_cost_cny"] == 0.0 and est_neg.json()["est_total_cny"] == 0.0
-        assert c.put("/api/system/quota", json={"enabled": True, "daily_cny": 0.20, "total_cny": None}).status_code == 200
-        # 先完成 fee n=2 → 已记账 0.10
+        assert "quota" not in est_neg.json() and "quota_block" not in est_neg.json()
         r = c.post(
             "/api/generations",
             json={"prompt_id": pid, "model_key": "fee-http", "n": 2, "params": {"size": "1K"}, "client_token": "bnd-1"},
@@ -1052,46 +991,18 @@ def test_quota_boundary_zero_negative_estimate_and_pending(wb, mock_http):
         assert r.status_code == 202, r.text
         g = wait_for_generation(c, r.json()["generation_id"])
         assert g["status"] == "succeeded" and g["total_cost_cny"] == pytest.approx(0.10, abs=1e-6)
-        # est>0 边界：0.10+0.05<=0.20 放行；0.15+0.05==0.20 仍放行（仅严格大于才拦）
-        r2 = c.post(
-            "/api/generations",
-            json={"prompt_id": pid, "model_key": "fee-http", "n": 1, "params": {"size": "1K"}, "client_token": "bnd-2"},
-        )
-        assert r2.status_code == 202, r2.text
-        assert wait_for_generation(c, r2.json()["generation_id"])["total_cost_cny"] == pytest.approx(0.05, abs=1e-6)
-        r3 = c.post(
-            "/api/generations",
-            json={"prompt_id": pid, "model_key": "fee-http", "n": 1, "params": {"size": "1K"}, "client_token": "bnd-3"},
-        )
-        assert r3.status_code == 202, r3.text
-        assert wait_for_generation(c, r3.json()["generation_id"])["total_cost_cny"] == pytest.approx(0.05, abs=1e-6)
-        st = c.get("/api/system/quota").json()
-        assert st["today_used_cny"] == pytest.approx(0.20, abs=1e-6)
-        # 已用恰好等于上限：est>0 被拦
-        r4 = c.post(
-            "/api/generations",
-            json={"prompt_id": pid, "model_key": "fee-http", "n": 1, "params": {"size": "1K"}, "client_token": "bnd-4"},
-        )
-        assert r4.status_code == 409 and r4.json()["error"]["code"] == "blocked_quota"
-        # 已用恰好等于上限：est=0（零单价模型）也被拦
-        r5 = c.post(
-            "/api/generations",
-            json={"prompt_id": pid, "model_key": "zero-http", "n": 1, "params": {"size": "1K"}, "client_token": "bnd-5"},
-        )
-        assert r5.status_code == 409
-        e5 = r5.json()["error"]
-        assert e5["code"] == "blocked_quota" and e5["details"]["scope"] == "daily"
-        assert e5["details"]["used"] == pytest.approx(0.20, abs=1e-6) and e5["details"]["cap"] == 0.20
-        # 负估价被钳到 0 后同样被拦（不会以负估价放行）
-        r6 = c.post(
-            "/api/generations",
-            json={"prompt_id": pid, "model_key": "neg-http", "n": 1, "params": {"size": "1K"}, "client_token": "bnd-6"},
-        )
-        assert r6.status_code == 409 and r6.json()["error"]["code"] == "blocked_quota"
-        # 预估接口同样返回 quota_block（est=0 且已用==上限）
+        for i, (mk, params) in enumerate((("fee-http", {"size": "1K"}), ("zero-http", {"size": "1K"}), ("neg-http", {"size": "1K"}))):
+            ri = c.post(
+                "/api/generations",
+                json={"prompt_id": pid, "model_key": mk, "n": 1, "params": params, "client_token": "bnd-x%d" % i},
+            )
+            assert ri.status_code == 202, (mk, ri.text)
+            gi = wait_for_generation(c, ri.json()["generation_id"])
+            assert gi["status"] == "succeeded"
         est_zero = c.post("/api/generations/estimate", json={"prompt_id": pid, "model_key": "zero-http", "n": 1, "params": {"size": "1K"}})
         assert est_zero.status_code == 200
-        assert est_zero.json()["quota_block"]["scope"] == "daily"
+        assert "quota_block" not in est_zero.json()
+        assert c.put("/api/system/quota", json={"enabled": True, "daily_cny": 0.01}).status_code == 404
 
 
 def test_generation_capability_resolution_uses_default_params_mode(client, mock_http):

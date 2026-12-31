@@ -48,6 +48,15 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "extra_allowed_hosts": [],
     "disable_keychain": False,
     "llm_system_prompt": "",
+    # item 472 通用工作台：对话助手投递 / 服务商探针 / 评审叠加预览图
+    "assistant_delivery_backend": "orca",  # orca | mock | command
+    "assistant_delivery_command": [],
+    "assistant_delivery_timeout_s": 15.0,
+    "assistant_delivery_mock_result": "ok",  # ok | fail | timeout | not_found
+    "assistant_delivery_mock_auto_reply": False,
+    "orca_cli_path": "orca",
+    "provider_http_timeout_s": 30.0,
+    "overlay_max_bytes": 10 * 1024 * 1024,
 }
 
 _LOGGER_NAME = "workbench"

@@ -13,7 +13,6 @@ from ..db import tx
 from ..util import now_iso, today_str
 from . import images as images_svc
 from . import models as models_svc
-from . import quota as quota_svc
 from .audit import audit_event
 
 PRIMARY_PROVIDER = "minimax"  # 仅用于可选付费后端的诊断兼容；不参与工作台限额与提交判断
@@ -65,8 +64,8 @@ def generation_row_to_dict(conn: sqlite3.Connection, g: sqlite3.Row, *, include_
     ).fetchall()
     out: dict[str, Any] = {
         "id": int(g["id"]),
-        "prompt_id": int(g["prompt_id"]),
-        "prompt_version_id": int(g["prompt_version_id"]),
+        "prompt_id": int(g["prompt_id"]) if g["prompt_id"] is not None else None,
+        "prompt_version_id": int(g["prompt_version_id"]) if g["prompt_version_id"] is not None else None,
         "model_config_id": int(g["model_config_id"]),
         "model_key": g["model_key"],
         "mode": g["mode"],
@@ -391,14 +390,7 @@ def estimate_generation(conn: sqlite3.Connection, settings: Settings, paid, body
         "dry_run": prep["model"]["backend_kind"] == "paid_imagegen",
         "cached_possible": False,
         "warnings": prep["warnings"],
-        "quota": quota_svc.quota_status(conn),
-        "quota_block": quota_svc.quota_block_for_spend(conn, prep["est_total_cny"]),
     }
-
-
-def _pre_submit_checks(conn: sqlite3.Connection, prep: dict[str, Any]) -> None:
-    """提交前统一限额预检（工作台自有账本）；不读取旧付费守卫状态。"""
-    quota_svc.check_quota_before_spend(conn, prep["est_total_cny"])
 
 
 def submit_generation(
@@ -440,7 +432,6 @@ def submit_generation(
         ref_upload_ids=body.get("ref_upload_ids") or [],
         raw_passthrough=body.get("raw_passthrough"),
     )
-    _pre_submit_checks(conn, prep)
 
     model = prep["model"]
     snapshot = {

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 
 from conftest import wait_for_generation, wait_for_run
 from testutil import make_png
@@ -142,17 +143,24 @@ def test_full_offline_chain(wb, fake_dir, mock_http, monkeypatch):
         assert new_detail["head_version"]["source"] == "img2prompt"
         assert new_detail["head_version"]["source_ref_id"] == str(run["run_id"])
 
-        # 9) 前端静态资源可访问（四分区前端已打包在 static/）
+        # 9) 前端静态资源：`/` 只服务新 SPA（item 472 / O1）；旧深色 SPA 由 T3 下线删除
         idx = c.get("/")
         assert idx.status_code == 200 and "提示词工作台" in idx.text
-        appjs = c.get("/static/app.js")
-        assert appjs.status_code == 200 and "renderPromptDetail" in appjs.text
-        for mod in ("prompts.js", "img2prompt.js", "config.js", "history.js"):
-            assert c.get("/static/js/views/" + mod).status_code == 200, mod
-        assert c.get("/static/js/views/models.js").status_code == 404
-        assert c.get("/static/js/views/settings.js").status_code == 404
-        assert "提示词库" in idx.text and "反推提示词" in idx.text and "系统配置" in idx.text
-        assert "quota-bar" in idx.text and "budget-bar" not in idx.text
+        assert "quota-bar" not in idx.text and "budget-bar" not in idx.text
+        assert "提示词库" not in idx.text and "反推提示词" not in idx.text
+        spa_dir = Path(__file__).resolve().parents[1] / "workbench" / "static" / "wb"
+        if (spa_dir / "app.js").is_file():
+            # T3 已交付新前端：新 SPA 资产可访问，旧 SPA 资产不再提供
+            assert c.get("/static/wb/app.js").status_code == 200
+            assert c.get("/static/app.js").status_code == 404
+            assert c.get("/static/index.html").status_code == 404
+        # 页面路径路由一律回 SPA（J3）
+        for page in ("/p/1", "/p/1/f/2", "/p/1/f/2/i/3", "/i/9", "/compare", "/search", "/images", "/review", "/usage", "/settings/local", "/config/providers", "/config", "/no-such-page"):
+            pg = c.get(page)
+            assert pg.status_code == 200 and "提示词工作台" in pg.text, page
+        # 未匹配的 /api/* 仍为 404 JSON
+        miss = c.get("/api/wb/definitely-not-a-route")
+        assert miss.status_code == 404
 
         # 10) 日志不含 prompt 正文/密钥；审计不含正文
         log_text = (wb.home / "logs" / "workbench.log").read_text(encoding="utf-8")

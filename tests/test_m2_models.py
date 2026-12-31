@@ -222,7 +222,7 @@ def test_http_json_model_no_code_change_end_to_end(client, wb, mock_http):
     assert spend.status_code == 200
     sj = spend.json()
     assert any(m["model_key"] == "mock-http" and m["cost_cny"] == 0.1 for m in sj["workbench_by_model"])
-    assert sj["quota"]["today_used_cny"] == 0.1
+    assert "quota" not in sj
     assert round(sj["workbench_usage"]["today"]["generation"], 4) == 0.1
     assert "budget" not in sj
 

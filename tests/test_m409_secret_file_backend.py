@@ -591,7 +591,7 @@ def test_migration_003_adds_secret_columns_and_backfills_existing_rows(tmp_path,
     monkeypatch.setenv("WB_HOME", str(home))
     monkeypatch.setenv("WB_DISABLE_KEYCHAIN", "1")
     settings = Settings.load(home=home, overrides={"disable_keychain": True})
-    assert migrate(settings) == [3]
+    assert migrate(settings) == [3, 4]
     assert migrate(settings) == []
 
     conn = connect(settings)
@@ -801,7 +801,8 @@ def test_migration_003_backfill_idempotent_and_recovers_missing_backfill(tmp_pat
     monkeypatch.setenv("WB_DISABLE_KEYCHAIN", "1")
     settings = Settings.load(home=home, overrides={"disable_keychain": True})
 
-    assert migrate(settings) == []  # 版本已记录，但幂等回填仍执行
+    assert migrate(settings) == [4]  # 版本已记录，但幂等回填仍执行
+    assert migrate(settings) == []
     conn = connect(settings)
     try:
         rows = {r["key"]: r for r in conn.execute("SELECT * FROM model_configs").fetchall()}

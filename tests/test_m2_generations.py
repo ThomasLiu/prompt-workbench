@@ -296,8 +296,7 @@ def test_estimate_dry_run_and_decoupled_from_paid_guard(wb, fake_dir):
         assert isinstance(j["warnings"], list)
         # 不再读取旧付费守卫预算
         assert "budget_snapshot" not in j
-        assert j["quota"]["enabled"] is False
-        assert j["quota_block"] is None
+        assert "quota" not in j and "quota_block" not in j
         dry = [x for x in fake_dir.calls() if x["kind"] == "dry_run"]
         assert len(dry) == 1
         assert dry[0]["dry_run"] is True and dry[0]["n"] == 1
@@ -335,7 +334,7 @@ def test_estimate_dry_run_and_decoupled_from_paid_guard(wb, fake_dir):
             "/api/generations/estimate",
             json={"prompt_id": pid, "model_key": "auto-route", "params": {"size": "1.5K"}},
         ).json()
-        assert est2["quota_block"] is None
+        assert "quota" not in est2 and "quota_block" not in est2
         assert est2["warnings"] == []
         r_dec = _submit(c, pid, "tok-decoupled", n=1)
         assert r_dec.status_code == 202, r_dec.text
@@ -361,82 +360,49 @@ def test_estimate_dry_run_and_decoupled_from_paid_guard(wb, fake_dir):
         assert r13.status_code == 422
 
 
-def test_quota_blocks_generation_and_scope(wb, fake_dir):
+def test_no_quota_blocks_generation_even_after_large_spend(wb, fake_dir):
+    """去限额（AC-89/90）：即使有大量历史花费仍可提交；/api/system/quota 已下线；预估不含 quota 字段。"""
     with wb.client() as c:
         pid, _ = _prompt(c)
-        st = c.get("/api/system/quota").json()
-        assert st["enabled"] is False and st["daily_cny"] is None and st["total_cny"] is None
-        assert st["blocked"] is False
-        for bad in (
-            {"enabled": True, "daily_cny": -1, "total_cny": None},
-            {"enabled": True, "daily_cny": 0, "total_cny": None},
-            {"enabled": True, "daily_cny": "abc", "total_cny": None},
-            {"enabled": True, "daily_cny": 10**12, "total_cny": None},
-            {"enabled": "yes", "daily_cny": None, "total_cny": None},
-            {"enabled": True, "daily_cny": True, "total_cny": None},
-        ):
-            rb = c.put("/api/system/quota", json=bad)
-            assert rb.status_code == 422, (bad, rb.text)
-            assert rb.json()["error"]["code"] == "quota_invalid"
-
-        # daily cap 0.2：首单预估 0.1531 通过并记账；第二单 0.1531+0.1531 > 0.2 → 409 blocked_quota
-        q = c.put("/api/system/quota", json={"enabled": True, "daily_cny": 0.2, "total_cny": None})
-        assert q.status_code == 200
-        qj = q.json()
-        assert qj["enabled"] is True and qj["daily_cny"] == 0.2 and qj["total_cny"] is None
-        assert qj["today_remaining_cny"] == 0.2 and qj["total_remaining_cny"] is None
-        r1 = _submit(c, pid, "tok-q-1", n=1)
+        # 旧额度路由物理删除：GET/PUT 均 404
+        assert c.get("/api/system/quota").status_code == 404
+        assert c.put("/api/system/quota", json={"enabled": True, "daily_cny": 0.001, "total_cny": 0.001}).status_code == 404
+        # 首单成功（fake 单价 0.1531）
+        r1 = _submit(c, pid, "tok-nq-1", n=1)
         assert r1.status_code == 202, r1.text
         g1 = wait_for_generation(c, r1.json()["generation_id"])
         assert g1["status"] == "succeeded"
         assert g1["total_cost_cny"] == pytest.approx(0.1531, abs=1e-6)
+        # 直接写入大量历史成功流水（模拟历史高花费）
+        import sqlite3
+        from workbench.util import now_iso
 
-        st2 = c.get("/api/system/quota").json()
-        assert st2["today_used_cny"] == pytest.approx(0.1531, abs=1e-6)
-        assert st2["total_used_cny"] == pytest.approx(0.1531, abs=1e-6)
-        assert st2["today_remaining_cny"] == pytest.approx(0.0469, abs=1e-4)
-        assert st2["total_remaining_cny"] is None
-
+        conn = sqlite3.connect(str(wb.home / "workbench.sqlite3"))
+        conn.execute(
+            "INSERT INTO generations(prompt_id, prompt_version_id, model_config_id, model_key, model_snapshot_json,"
+            " prompt_positive_snapshot, params_json, mode, requested_n, task_key, status, total_cost_cny, created_at, finished_at)"
+            " VALUES (?,1,1,'auto-route','{}','p','{}','t2i',1,'wb/hist/v1/g1','succeeded',9999.0,?,?)",
+            (pid, now_iso(), now_iso()),
+        )
+        conn.commit()
+        conn.close()
+        # 预估接口无 quota/quota_block；不影响提交
         est = c.post(
             "/api/generations/estimate",
             json={"prompt_id": pid, "model_key": "auto-route", "n": 1, "params": {"size": "1.5K"}},
-        ).json()
-        assert est["quota"]["today_used_cny"] == pytest.approx(0.1531, abs=1e-6)
-        assert est["quota_block"]["scope"] == "daily"
-
-        before = c.get("/api/generations?prompt_id=%d" % pid).json()
-        r2 = _submit(c, pid, "tok-q-2", n=1)
-        assert r2.status_code == 409
-        err = r2.json()["error"]
-        assert err["code"] == "blocked_quota"
-        assert err["details"]["scope"] == "daily"
-        assert err["details"]["used"] == pytest.approx(0.1531, abs=1e-6)
-        assert err["details"]["cap"] == 0.2
-        assert "今日额度已用完" in err["message"]
-        assert "没有提交" in err["message"]
-        assert len(c.get("/api/generations?prompt_id=%d" % pid).json()) == len(before)
-        assert len([x for x in fake_dir.calls() if x["kind"] == "gen"]) == 1
-
-        # total cap：daily 不限，总额 0.2 → scope=total
-        q2 = c.put("/api/system/quota", json={"enabled": True, "daily_cny": None, "total_cny": 0.2})
-        assert q2.status_code == 200 and q2.json()["daily_cny"] is None
-        r3 = _submit(c, pid, "tok-q-3", n=1)
-        assert r3.status_code == 409
-        e3 = r3.json()["error"]
-        assert e3["code"] == "blocked_quota" and e3["details"]["scope"] == "total"
-        assert "总额度已用完" in e3["message"]
-
-        # 关闭限额：只统计、不拦截
-        q3 = c.put("/api/system/quota", json={"enabled": False, "daily_cny": 0.2, "total_cny": 0.2})
-        assert q3.status_code == 200 and q3.json()["blocked"] is False
-        r4 = _submit(c, pid, "tok-q-4", n=1)
-        assert r4.status_code == 202, r4.text
-        g4 = wait_for_generation(c, r4.json()["generation_id"])
-        assert g4["status"] == "succeeded"
-        st4 = c.get("/api/system/quota").json()
-        assert st4["enabled"] is False
-        assert st4["today_used_cny"] == pytest.approx(0.3062, abs=1e-4)
-        assert st4["has_usage"] is True
+        )
+        assert est.status_code == 200
+        ej = est.json()
+        assert "quota" not in ej and "quota_block" not in ej
+        assert ej["est_total_cny"] == pytest.approx(0.1531, abs=1e-6)
+        # 历史花费巨大仍可提交（无 blocked_quota）
+        r2 = _submit(c, pid, "tok-nq-2", n=1)
+        assert r2.status_code == 202, r2.text
+        g2 = wait_for_generation(c, r2.json()["generation_id"])
+        assert g2["status"] == "succeeded"
+        # 已用成本仅统计成功项，不受历史行影响
+        assert c.get("/api/system/info").status_code == 200
+        assert "quota" not in c.get("/api/system/info").json()
 
 
 def test_cancel_queued_and_retry_failed(wb, fake_dir):
