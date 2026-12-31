@@ -342,6 +342,10 @@ def ledger_row_to_dict(conn: sqlite3.Connection, row: sqlite3.Row | dict) -> dic
     group_id = int(l["group_id"]) if l.get("group_id") is not None else None
     amount = l.get("amount_cents")
     unit = l.get("unit_price_cents")
+    img_rows = conn.execute(
+        "SELECT id FROM generation_items WHERE generation_id=? ORDER BY idx ASC", (gid,)
+    ).fetchall()
+    image_ids = [int(r["id"]) for r in img_rows]
     return {
         "id": int(l["id"]),
         "generation_id": gid,
@@ -373,6 +377,8 @@ def ledger_row_to_dict(conn: sqlite3.Connection, row: sqlite3.Row | dict) -> dic
         "amount_kind": _ledger_amount_kind(str(l.get("status") or ""), int(amount) if amount is not None else None),
         "uncertain_mark": bool(l.get("uncertain_mark")),
         "status": l.get("status"),
+        "image_ids": image_ids,
+        "first_image_id": (image_ids[0] if image_ids else None),
         "links": {
             "generation_url": "/api/wb/generations/%d" % gid,
             "group_url": ("/api/wb/generation-groups/%d" % group_id) if group_id is not None else None,
@@ -421,6 +427,8 @@ def _new_group(key: str, label: str, **extra: Any) -> dict[str, Any]:
         "amount_cny": "0.00",
         "unpriced_rows": 0,
         "uncertain_cents": 0,
+        "failed_n": 0,
+        "uncertain_rows": 0,
     }
     g.update(extra)
     return g
@@ -433,6 +441,10 @@ def _accumulate(g: dict[str, Any], l: dict[str, Any]) -> None:
     unc = int(l.get("uncertain_n") or 0)
     g["requested_n"] += req
     g["succeeded_n"] += succ
+    if str(l.get("status") or "") == "failed":
+        g["failed_n"] += 1
+    if l.get("uncertain_mark"):
+        g["uncertain_rows"] += 1
     amount = l.get("amount_cents")
     if amount is None:
         g["unpriced_rows"] += 1

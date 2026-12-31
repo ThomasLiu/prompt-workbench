@@ -49,7 +49,7 @@
 
 ## 5. 去限额（AC-89 / 技术方案 §9）
 
-- 已删除：`api/routes_config.py`（`/api/system/quota`）、`services/quota.py` 中的额度配置/拦截/状态函数、`services/generations.py` 的提交前额度预检、`services/chat.py` 与 `services/img2prompt.py` 的 `check_quota_before_spend` 调用；`/api/system/info` 与 `/api/reports/spend` 去掉 `quota` 字段（`/api/system/info` 保留只读 `usage` 聚合）。
+- 已删除：`api/routes_config.py`（`/api/system/quota`）、`services/quota.py` 中的额度配置/拦截/状态函数、`services/generations.py` 的提交前额度预检、`services/chat.py` 与 `services/img2prompt.py` 的额度预检调用；`/api/system/info` 与 `/api/reports/spend` 去掉 `quota` 字段（`/api/system/info` 保留只读 `usage` 聚合）。
 - 旧测试同步改为「有历史花费仍可提交」「旧额度路由 404」；`/api/wb/folders/{fid}/generations` 与预估接口不再有任何金额拦截，预估仅展示。
 - 旧深色前端的下线（删除 `static/index.html|app.js|styles.css|js/**` 与额度界面）由前端 worker（T3）执行；后端 `/` 与页面路径均回退到 `static/wb/index.html`（T3 未合入前返回最小占位页）。
 

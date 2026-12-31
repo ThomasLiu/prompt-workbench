@@ -65,7 +65,7 @@ def _all_dim_summary_equal(summary: dict) -> None:
     totals = summary["totals"]
     for dim in ("by_model", "by_prompt_version", "by_project_folder", "by_initiator", "by_date"):
         groups = summary[dim]
-        for key in ("rows", "requested_n", "succeeded_n", "unpriced_n", "amount_cents", "unpriced_rows", "uncertain_cents"):
+        for key in ("rows", "requested_n", "succeeded_n", "unpriced_n", "amount_cents", "unpriced_rows", "uncertain_cents", "failed_n", "uncertain_rows"):
             assert sum(g[key] for g in groups) == totals[key], (dim, key)
         for g in groups:
             assert g["amount_cny"] == "%.2f" % (g["amount_cents"] / 100.0)
@@ -101,9 +101,14 @@ def test_ac86_ledger_row_per_batch_fields(wb, mock_http):
         assert a["uncertain_mark"] is False and a["status"] == "succeeded"
         assert a["links"]["generation_url"] == "/api/wb/generations/%d" % bid_a
         assert a["links"]["group_url"] == "/api/wb/generation-groups/%d" % gid
+        # 图片标识（前端「查看图片」用）：image_ids 按 idx 顺序 + first_image_id
+        batch_items = c.get(a["links"]["generation_url"]).json()["generation"]["items"]
+        assert a["image_ids"] == [it["id"] for it in batch_items]
+        assert len(a["image_ids"]) == 2 and a["first_image_id"] == a["image_ids"][0]
         # 可跳批次/图片
         assert c.get(a["links"]["generation_url"]).status_code == 200
         assert c.get(a["links"]["group_url"]).status_code == 200
+        assert c.get("/api/wb/images/%d" % a["first_image_id"]).status_code == 200
         b = rows[key_b]
         assert b["requested_n"] == 1 and b["succeeded_n"] == 1 and b["amount_cents"] == 20
         assert len({row["generation_id"] for row in led["items"]}) == 2
@@ -147,6 +152,7 @@ def test_ac87_amount_rules_and_unpriced(wb, mock_http):
         assert t["unpriced_n"] == 2  # 无单价成功 2 张
         assert t["unpriced_rows"] == 1
         assert t["uncertain_cents"] == 0
+        assert t["failed_n"] == 1 and t["uncertain_rows"] == 0
         _all_dim_summary_equal(s)
 
 
@@ -185,6 +191,7 @@ def test_ac88_uncertain_amount_marked_no_retry(wb, mock_http):
         s = c.get("/api/wb/usage/summary").json()
         assert s["totals"]["uncertain_cents"] == 12
         assert s["totals"]["amount_cents"] == 12
+        assert s["totals"]["uncertain_rows"] == 1 and s["totals"]["failed_n"] == 0
         _all_dim_summary_equal(s)
         # 服务商只收到 1 次生成请求
         gen_posts = [x for x in mock_http.requests if x["path_only"] == "/images/generations"]
@@ -375,6 +382,7 @@ def test_ac92_ledger_filters_and_pagination(wb, mock_http):
         # 汇总与列表同步（同一筛选）
         s = c.get("/api/wb/usage/summary?status=failed").json()
         assert s["totals"]["rows"] == 1 and s["totals"]["amount_cents"] == 0
+        assert s["totals"]["failed_n"] == 1 and s["totals"]["uncertain_rows"] == 0
         assert s["filters"]["status"] == "failed" and s["filters"]["project"] is None
         s2 = c.get("/api/wb/usage/summary?by=%s" % "助手甲").json()
         assert s2["totals"]["rows"] == 1
