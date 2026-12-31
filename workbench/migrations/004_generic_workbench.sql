@@ -313,7 +313,8 @@ CREATE TABLE usage_ledger (
   status TEXT NOT NULL CHECK(status IN ('queued','running','succeeded','partial','failed','uncertain','canceled')),
   finished_at TEXT,
   created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  reconcile_error TEXT
 );
 CREATE INDEX idx_ledger_date ON usage_ledger(ledger_date);
 CREATE INDEX idx_ledger_folder ON usage_ledger(folder_id, id DESC);
@@ -325,7 +326,8 @@ CREATE TRIGGER trg_ledger_no_delete BEFORE DELETE ON usage_ledger
 BEGIN SELECT RAISE(ABORT, 'usage_ledger is append-only'); END;
 
 CREATE TRIGGER trg_ledger_immutable_cols BEFORE UPDATE ON usage_ledger
-WHEN NEW.generation_id IS NOT OLD.generation_id
+WHEN NEW.id IS NOT OLD.id
+  OR NEW.generation_id IS NOT OLD.generation_id
   OR NEW.group_id IS NOT OLD.group_id
   OR NEW.folder_id IS NOT OLD.folder_id
   OR NEW.project_id IS NOT OLD.project_id

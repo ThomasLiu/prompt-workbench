@@ -115,6 +115,7 @@ export async function render(ctx) {
   async function loadAll() {
     const seq = ++requestSeq;
     state.loading = true;
+    state.loadingMore = false;
     state.error = '';
     renderOverview();
     renderDims();
@@ -166,13 +167,15 @@ export async function render(ctx) {
 
   async function loadMore() {
     if (state.loadingMore || !state.hasMore) return;
+    // F-08：捕获当前筛选序号；切换筛选（loadAll 递增 requestSeq）后，旧响应一律丢弃
+    const seq = requestSeq;
     state.loadingMore = true;
     renderLedger();
     try {
       const res = await api.get('/api/wb/usage/ledger', {
         query: { ...filterParams(), limit: 20, offset: state.ledger.length },
       });
-      if (!alive) return;
+      if (!alive || seq !== requestSeq) return;
       const seen = new Set(state.ledger.map((r) => r.id));
       for (const row of (res && res.items) || []) {
         if (!seen.has(row.id)) { seen.add(row.id); state.ledger.push(row); }
@@ -180,11 +183,11 @@ export async function render(ctx) {
       state.ledgerTotal = (res && typeof res.total === 'number') ? res.total : state.ledgerTotal;
       state.hasMore = !!(res && res.has_more);
     } catch (err) {
-      if (!alive) return;
+      if (!alive || seq !== requestSeq) return;
       // 保持已有数据
       void err;
     } finally {
-      if (alive) { state.loadingMore = false; renderLedger(); }
+      if (alive && seq === requestSeq) { state.loadingMore = false; renderLedger(); }
     }
   }
 

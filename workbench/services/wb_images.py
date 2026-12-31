@@ -328,6 +328,8 @@ def api_params_detail(conn: sqlite3.Connection, gen: sqlite3.Row | dict, snapsho
         items.append(_item(key, key))
         seen_keys.add(key)
     not_recorded = [it["key"] for it in items if not it["recorded"]]
+    gid = g.get("id")
+    led = ledger_row(conn, int(gid)) if gid is not None else None
     return {
         "recorded": recorded,
         "items": items,
@@ -335,6 +337,8 @@ def api_params_detail(conn: sqlite3.Connection, gen: sqlite3.Row | dict, snapsho
         "not_applicable": not_applicable,
         "reused_from_generation_id": reused_from,
         "ref_image": ref_image,
+        # F07：前端详情页从 batch.api_params.amount_formula 读取金额公式（与 batch.amount_formula 同值）
+        "amount_formula": amount_formula(led, g),
     }
 
 
@@ -409,12 +413,24 @@ def amount_formula(ledger: sqlite3.Row | dict | None, gen: sqlite3.Row | dict) -
             return "无单价记录；生成中"
         return "无单价记录，不计入金额"
     if status in ("failed", "canceled", "blocked"):
-        return "单价 ¥%.2f × 成功 0 张 = ¥0.00" % (unit / 100.0)
+        return "失败或取消：不计费（成功 0 张 = ¥0.00）"
     if status in ("queued", "running"):
         return "单价 ¥%.2f × 请求 %d 张（生成中）" % (unit / 100.0, int(g.get("requested_n") or 0))
-    base = "单价 ¥%.2f × 成功 %d 张 = ¥%.2f" % (unit / 100.0, succ, (amount or 0) / 100.0)
-    if unc > 0:
-        base += "（含不确定 %d 张，待核对）" % unc
+    if unc > 0 and succ > 0:
+        base = "单价 ¥%.2f × (成功 %d 张 + 不确定 %d 张) = ¥%.2f（含不确定项，按预估待核对）" % (
+            unit / 100.0, succ, unc, (amount or 0) / 100.0
+        )
+    elif unc > 0:
+        base = "单价 ¥%.2f × 不确定 %d 张 = ¥%.2f（按预估待核对）" % (
+            unit / 100.0, unc, (amount or 0) / 100.0
+        )
+    else:
+        base = "单价 ¥%.2f × 成功 %d 张 = ¥%.2f" % (unit / 100.0, succ, (amount or 0) / 100.0)
+        req = int(g.get("requested_n") or 0)
+        if status == "partial" or (req and req > succ and succ > 0):
+            failed_n = max(0, req - succ - unc)
+            if failed_n:
+                base += "（另有 %d 张未成功，不计费）" % failed_n
     return base
 
 
@@ -434,7 +450,8 @@ def actions_allowed_for(conn: sqlite3.Connection, item: sqlite3.Row | dict, acto
             "good": True,
             "annotate": True,
             "finalize": True,
-            "review_request": True,
+            # F2/F3（请主人看/撤销）仅 Orca bot 可调，主人调用会 403 bot_identity_required
+            "review_request": False,
             "regenerate": True,
             "disabled_reason": None,
         }
@@ -442,7 +459,7 @@ def actions_allowed_for(conn: sqlite3.Connection, item: sqlite3.Row | dict, acto
         "good": True,
         "annotate": False,
         "finalize": can_bot_finalize(conn, actor.name),
-        "review_request": False,
+        "review_request": True,
         "regenerate": True,
         "disabled_reason": None,
     }
@@ -616,11 +633,12 @@ def _base_filters(conn: sqlite3.Connection, query: dict[str, Any], *, include_ta
         params.append(int(group))
     date_from = query.get("from")
     if date_from:
-        where.append("substr(COALESCE(i.finished_at, g.created_at), 1, 10) >= ?")
+        # 与使用历史 ledger_date（= created_at[:10]，北京时间提交日）同口径
+        where.append("substr(g.created_at, 1, 10) >= ?")
         params.append(str(date_from)[:10])
     date_to = query.get("to")
     if date_to:
-        where.append("substr(COALESCE(i.finished_at, g.created_at), 1, 10) <= ?")
+        where.append("substr(g.created_at, 1, 10) <= ?")
         params.append(str(date_to)[:10])
     matched_ids: list[int] | None = None
     if include_q and query.get("q"):

@@ -8,8 +8,15 @@ from fastapi import APIRouter, Body, Depends
 from pydantic import BaseModel, Field
 
 from ..services import wb_chat as svc
-from .actor import Actor, get_actor
-from .deps import get_conn, get_origin, get_settings
+from .actor import Actor
+from .deps import (
+    get_actor,
+    get_conn,
+    get_origin,
+    get_settings,
+    require_chat_post_dep,
+    require_owner_dep,
+)
 
 router = APIRouter(prefix="/api/wb")
 
@@ -69,7 +76,7 @@ def list_messages(
 def post_message(
     fid: int,
     body: MessageBody,
-    actor: Actor = Depends(get_actor),
+    actor: Actor = Depends(require_chat_post_dep),
     conn=Depends(get_conn),
     settings=Depends(get_settings),
     origin: str = Depends(get_origin),
@@ -85,7 +92,7 @@ def retry_message(
     fid: int,
     mid: int,
     body: RetryBody,
-    actor: Actor = Depends(get_actor),
+    actor: Actor = Depends(require_owner_dep),
     conn=Depends(get_conn),
     settings=Depends(get_settings),
     origin: str = Depends(get_origin),
@@ -108,7 +115,7 @@ def list_drafts(
 def patch_draft(
     did: int,
     body: DraftPatchBody,
-    actor: Actor = Depends(get_actor),
+    actor: Actor = Depends(require_owner_dep),
     conn=Depends(get_conn),
     settings=Depends(get_settings),
 ):
@@ -119,7 +126,7 @@ def patch_draft(
 def discard_draft(
     did: int,
     body: DiscardBody | None = Body(default=None),
-    actor: Actor = Depends(get_actor),
+    actor: Actor = Depends(require_owner_dep),
     conn=Depends(get_conn),
     settings=Depends(get_settings),
 ):
@@ -130,7 +137,7 @@ def discard_draft(
 def finalize_folder(
     fid: int,
     body: FinalizeBody,
-    actor: Actor = Depends(get_actor),
+    actor: Actor = Depends(require_owner_dep),
     conn=Depends(get_conn),
     settings=Depends(get_settings),
 ):

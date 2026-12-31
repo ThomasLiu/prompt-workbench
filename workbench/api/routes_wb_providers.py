@@ -8,8 +8,8 @@ from fastapi import APIRouter, Body, Depends
 from pydantic import BaseModel, Field
 
 from ..services import providers as svc
-from .actor import Actor, get_actor, require_owner
-from .deps import get_conn, get_settings
+from .actor import Actor
+from .deps import get_conn, get_settings, require_owner_dep
 
 router = APIRouter(prefix="/api/wb")
 
@@ -31,6 +31,7 @@ class ProviderPatchBody(BaseModel):
 class KeyBody(BaseModel):
     api_key: str | None = None
     run_test_pull: bool | None = None
+    base_url: str | None = None
 
 
 class SelectionBody(BaseModel):
@@ -50,32 +51,29 @@ class EnableModelBody(BaseModel):
 
 @router.get("/providers/templates")
 def list_templates(
-    actor: Actor = Depends(get_actor),
+    actor: Actor = Depends(require_owner_dep),
     conn=Depends(get_conn),
     settings=Depends(get_settings),
 ):
-    require_owner(actor, "GET /api/wb/providers/templates")
     return svc.list_templates()
 
 
 @router.get("/providers")
 def list_providers(
-    actor: Actor = Depends(get_actor),
+    actor: Actor = Depends(require_owner_dep),
     conn=Depends(get_conn),
     settings=Depends(get_settings),
 ):
-    require_owner(actor, "GET /api/wb/providers")
     return svc.list_providers(conn, settings)
 
 
 @router.post("/providers", status_code=201)
 def create_provider(
     body: ProviderCreateBody,
-    actor: Actor = Depends(get_actor),
+    actor: Actor = Depends(require_owner_dep),
     conn=Depends(get_conn),
     settings=Depends(get_settings),
 ):
-    require_owner(actor, "POST /api/wb/providers")
     return svc.create_provider(conn, settings, body.model_dump())
 
 
@@ -83,11 +81,10 @@ def create_provider(
 def patch_provider(
     pid: int,
     body: ProviderPatchBody,
-    actor: Actor = Depends(get_actor),
+    actor: Actor = Depends(require_owner_dep),
     conn=Depends(get_conn),
     settings=Depends(get_settings),
 ):
-    require_owner(actor, "PATCH /api/wb/providers/{pid}")
     return svc.patch_provider(conn, settings, pid, body.model_dump(exclude_unset=True))
 
 
@@ -95,44 +92,40 @@ def patch_provider(
 def put_provider_key(
     pid: int,
     body: KeyBody,
-    actor: Actor = Depends(get_actor),
+    actor: Actor = Depends(require_owner_dep),
     conn=Depends(get_conn),
     settings=Depends(get_settings),
 ):
-    require_owner(actor, "PUT /api/wb/providers/{pid}/key")
-    return svc.put_provider_key(conn, settings, pid, body.api_key, body.run_test_pull)
+    return svc.put_provider_key(conn, settings, pid, body.api_key, body.run_test_pull, base_url=body.base_url)
 
 
 @router.delete("/providers/{pid}/key")
 def delete_provider_key(
     pid: int,
-    actor: Actor = Depends(get_actor),
+    actor: Actor = Depends(require_owner_dep),
     conn=Depends(get_conn),
     settings=Depends(get_settings),
 ):
-    require_owner(actor, "DELETE /api/wb/providers/{pid}/key")
     return svc.delete_provider_key(conn, settings, pid)
 
 
 @router.post("/providers/{pid}/test")
 def test_provider(
     pid: int,
-    actor: Actor = Depends(get_actor),
+    actor: Actor = Depends(require_owner_dep),
     conn=Depends(get_conn),
     settings=Depends(get_settings),
 ):
-    require_owner(actor, "POST /api/wb/providers/{pid}/test")
     return svc.test_provider(conn, settings, pid)
 
 
 @router.post("/providers/{pid}/pull")
 def pull_provider(
     pid: int,
-    actor: Actor = Depends(get_actor),
+    actor: Actor = Depends(require_owner_dep),
     conn=Depends(get_conn),
     settings=Depends(get_settings),
 ):
-    require_owner(actor, "POST /api/wb/providers/{pid}/pull")
     return svc.pull_provider(conn, settings, pid)
 
 
@@ -140,11 +133,10 @@ def pull_provider(
 def list_candidates(
     pid: int,
     only: str = "image",
-    actor: Actor = Depends(get_actor),
+    actor: Actor = Depends(require_owner_dep),
     conn=Depends(get_conn),
     settings=Depends(get_settings),
 ):
-    require_owner(actor, "GET /api/wb/providers/{pid}/candidates")
     return svc.list_candidates(conn, settings, pid, only=only)
 
 
@@ -152,11 +144,10 @@ def list_candidates(
 def import_models(
     pid: int,
     body: ImportBody,
-    actor: Actor = Depends(get_actor),
+    actor: Actor = Depends(require_owner_dep),
     conn=Depends(get_conn),
     settings=Depends(get_settings),
 ):
-    require_owner(actor, "POST /api/wb/providers/{pid}/models")
     return svc.import_models(conn, settings, pid, body.model_dump())
 
 
@@ -164,20 +155,18 @@ def import_models(
 def enable_model(
     key: str,
     body: EnableModelBody,
-    actor: Actor = Depends(get_actor),
+    actor: Actor = Depends(require_owner_dep),
     conn=Depends(get_conn),
     settings=Depends(get_settings),
 ):
-    require_owner(actor, "POST /api/wb/models/{key}/enable")
     return svc.set_model_enabled(conn, settings, key, bool(body.enabled))
 
 
 @router.post("/models/{key}/test")
 def test_model(
     key: str,
-    actor: Actor = Depends(get_actor),
+    actor: Actor = Depends(require_owner_dep),
     conn=Depends(get_conn),
     settings=Depends(get_settings),
 ):
-    require_owner(actor, "POST /api/wb/models/{key}/test")
     return svc.test_model(conn, settings, key)

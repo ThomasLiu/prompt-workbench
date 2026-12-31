@@ -516,11 +516,11 @@ def submit_generation(
                 {"generation_id": int(row["id"]) if row else None, "status": row["status"] if row else None},
             )
         raise
-    # 旧提示词库流程也纳入使用历史（§4.8 / D6）：批次创建后即补流水行（queued）
+    # 旧提示词库流程也纳入使用历史（§4.8 / D6）：批次创建后即补流水行（queued）；失败不静默吞错（F06）
     try:
         wb_usage_svc.ledger_ensure_row(conn, gid)
-    except Exception:
-        pass
+    except Exception as exc:  # noqa: BLE001
+        wb_usage_svc.mark_reconcile_error(conn, gid, exc, source="submit", settings=settings)
     if queue is not None:
         try:
             queue.wake()
@@ -585,7 +585,9 @@ def retry_generation(
     return submit_generation(conn, settings, paid, queue, payload, retry_of_generation_id=int(gid))
 
 
-def compute_generation_status(conn: sqlite3.Connection, gid: int) -> str:
+def compute_generation_status(
+    conn: sqlite3.Connection, gid: int, *, settings: Settings | None = None, source: str = "compute"
+) -> str:
     g = conn.execute("SELECT * FROM generations WHERE id=?", (int(gid),)).fetchone()
     if not g:
         return ""
@@ -629,20 +631,21 @@ def compute_generation_status(conn: sqlite3.Connection, gid: int) -> str:
         "UPDATE generations SET status=?, total_cost_cny=?, error_code=?, error_message=?, finished_at=? WHERE id=?",
         (new_status, total_cost, err_c, err_m, finished_at, int(gid)),
     )
-    # 使用流水钩子：同事务同步状态/张数/金额（无行则补插）
-    try:
-        wb_usage_svc.ledger_sync_batch(conn, int(gid))
-    except Exception:
-        pass
+    # 使用流水钩子：同事务同步状态/张数/金额（无行则补插）；失败落 reconcile_error+审计+ERROR 日志（F06）
+    wb_usage_svc.safe_ledger_sync(conn, int(gid), source="%s:%s" % (source, new_status), settings=settings)
     return new_status
 
 
-def finalize_generation(conn: sqlite3.Connection, gid: int) -> str:
+def finalize_generation(
+    conn: sqlite3.Connection, gid: int, *, settings: Settings | None = None, source: str = "finalize"
+) -> str:
     with tx(conn):
-        return compute_generation_status(conn, gid)
+        return compute_generation_status(conn, gid, settings=settings, source=source)
 
 
-def cancel_generation(conn: sqlite3.Connection, gid: int) -> dict[str, Any]:
+def cancel_generation(
+    conn: sqlite3.Connection, gid: int, *, settings: Settings | None = None
+) -> dict[str, Any]:
     g = conn.execute("SELECT * FROM generations WHERE id=?", (int(gid),)).fetchone()
     if not g:
         raise not_found("生成批次不存在", "generation_not_found")
@@ -663,7 +666,7 @@ def cancel_generation(conn: sqlite3.Connection, gid: int) -> dict[str, Any]:
             "generation.cancel",
             {"generation_id": int(gid), "item_ids": [int(q["id"]) for q in queued]},
         )
-        status = compute_generation_status(conn, gid)
+        status = compute_generation_status(conn, gid, settings=settings, source="cancel")
     running = int(
         conn.execute(
             "SELECT COUNT(*) AS c FROM generation_items WHERE generation_id=? AND status='running'", (int(gid),)
@@ -678,7 +681,7 @@ def cancel_generation(conn: sqlite3.Connection, gid: int) -> dict[str, Any]:
     }
 
 
-def recover_running_generations(conn: sqlite3.Connection) -> int:
+def recover_running_generations(conn: sqlite3.Connection, *, settings: Settings | None = None) -> int:
     """启动恢复：running item → uncertain（E_RESTART），不自动重提；重算相关批次状态。"""
     rows = conn.execute("SELECT * FROM generation_items WHERE status='running'").fetchall()
     ts = now_iso()
@@ -700,8 +703,8 @@ def recover_running_generations(conn: sqlite3.Connection) -> int:
                 )
                 recovered += 1
         for gid in gids:
-            finalize_generation(conn, gid)
+            finalize_generation(conn, gid, settings=settings, source="recover")
     # 其他非终态批次（例如 queued 批次仍有 queued item）保持不变；running 但无 running item 的批次重算
     for g in conn.execute("SELECT id FROM generations WHERE status='running'").fetchall():
-        finalize_generation(conn, int(g["id"]))
+        finalize_generation(conn, int(g["id"]), settings=settings, source="recover")
     return recovered

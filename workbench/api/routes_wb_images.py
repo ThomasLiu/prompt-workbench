@@ -10,8 +10,8 @@ from pydantic import BaseModel, Field
 from ..services import wb_annotations as anno_svc
 from ..services import wb_images as images_svc
 from ..services import wb_review as review_svc
-from .actor import Actor, get_actor
-from .deps import get_conn, get_origin, get_settings
+from .actor import Actor
+from .deps import get_actor, get_conn, get_origin, get_settings, require_owner_dep
 
 router = APIRouter(prefix="/api/wb")
 
@@ -115,7 +115,7 @@ def list_annotations(
 def create_annotation(
     iid: int,
     body: AnnotationBody,
-    actor: Actor = Depends(get_actor),
+    actor: Actor = Depends(require_owner_dep),
     conn=Depends(get_conn),
     settings=Depends(get_settings),
 ):
@@ -126,7 +126,7 @@ def create_annotation(
 def patch_annotation(
     aid: int,
     body: AnnotationPatchBody,
-    actor: Actor = Depends(get_actor),
+    actor: Actor = Depends(require_owner_dep),
     conn=Depends(get_conn),
     settings=Depends(get_settings),
 ):
@@ -136,7 +136,7 @@ def patch_annotation(
 @router.delete("/annotations/{aid}")
 def delete_annotation(
     aid: int,
-    actor: Actor = Depends(get_actor),
+    actor: Actor = Depends(require_owner_dep),
     conn=Depends(get_conn),
     settings=Depends(get_settings),
 ):
@@ -146,7 +146,7 @@ def delete_annotation(
 @router.post("/review-requests", status_code=201)
 def create_review_request(
     body: ReviewRequestBody,
-    actor: Actor = Depends(get_actor),
+    actor: Actor = Depends(require_owner_dep),
     conn=Depends(get_conn),
     settings=Depends(get_settings),
     origin: str = Depends(get_origin),

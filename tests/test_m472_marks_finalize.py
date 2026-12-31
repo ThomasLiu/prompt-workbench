@@ -526,3 +526,19 @@ def test_pending_review_unfiled_and_filter(wb, mock_http):
         # 按已删文件夹筛选 → filtered 0，total 仍 1
         filtered = c.get("/api/wb/review/pending?folder_id=%d" % fid).json()
         assert filtered["total"] == 1 and filtered["filtered_total"] == 0 and filtered["groups"] == []
+
+
+def test_f14_owner_single_finalize_already_finalized_pending_marks_seen(wb, mock_http):
+    """F14：单张 finalize 对已定稿且 pending_owner 的图与批量路径一致——主人调用转 seen（changed:false）。"""
+    with wb.client() as c:
+        ctx = quick_generated_image(c, mock_http)
+        iid = ctx["image"]["id"]
+        c.put("/api/wb/settings/finalize-grants", json={"mode": "list", "bots": ["助手甲"]})
+        c.post("/api/wb/images/%d/review/request" % iid, json={"note": "请定稿"}, headers=bot("助手甲"))
+        bf = c.post("/api/wb/images/%d/finalize" % iid, headers=bot("助手甲"))
+        assert bf.status_code == 200 and bf.json()["finalized"]["by"] == "助手甲"
+        assert bf.json()["review"]["state"] == "pending_owner"  # bot 定稿不视同已看
+        of = c.post("/api/wb/images/%d/finalize" % iid)
+        assert of.status_code == 200 and of.json()["changed"] is False
+        assert of.json()["review"]["state"] == "seen" and of.json()["review"]["decided_by"] == "主人"
+        assert c.get("/api/wb/images/%d" % iid).json()["image"]["review"]["state"] == "seen"

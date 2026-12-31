@@ -7,8 +7,15 @@ from pydantic import BaseModel
 
 from ..services import wb_export as export_svc
 from ..services import wb_marks as svc
-from .actor import Actor, get_actor
-from .deps import get_conn, get_settings
+from .actor import Actor
+from .deps import (
+    get_actor,
+    get_conn,
+    get_settings,
+    require_bot_dep,
+    require_finalize_dep,
+    require_owner_dep,
+)
 
 router = APIRouter(prefix="/api/wb")
 
@@ -41,7 +48,7 @@ def set_good(
 def review_request_mark(
     iid: int,
     body: NoteBody | None = Body(default=None),
-    actor: Actor = Depends(get_actor),
+    actor: Actor = Depends(require_bot_dep),
     conn=Depends(get_conn),
     settings=Depends(get_settings),
 ):
@@ -51,7 +58,7 @@ def review_request_mark(
 @router.post("/images/{iid}/review/withdraw")
 def review_withdraw(
     iid: int,
-    actor: Actor = Depends(get_actor),
+    actor: Actor = Depends(require_bot_dep),
     conn=Depends(get_conn),
     settings=Depends(get_settings),
 ):
@@ -61,7 +68,7 @@ def review_withdraw(
 @router.post("/images/{iid}/review/seen")
 def review_seen(
     iid: int,
-    actor: Actor = Depends(get_actor),
+    actor: Actor = Depends(require_owner_dep),
     conn=Depends(get_conn),
     settings=Depends(get_settings),
 ):
@@ -72,7 +79,7 @@ def review_seen(
 def review_return(
     iid: int,
     body: NoteBody | None = Body(default=None),
-    actor: Actor = Depends(get_actor),
+    actor: Actor = Depends(require_owner_dep),
     conn=Depends(get_conn),
     settings=Depends(get_settings),
 ):
@@ -93,7 +100,7 @@ def pending_review(
 @router.post("/images/{iid}/finalize")
 def finalize_image(
     iid: int,
-    actor: Actor = Depends(get_actor),
+    actor: Actor = Depends(require_finalize_dep),
     conn=Depends(get_conn),
     settings=Depends(get_settings),
 ):
@@ -103,7 +110,7 @@ def finalize_image(
 @router.delete("/images/{iid}/finalize")
 def unfinalize_image(
     iid: int,
-    actor: Actor = Depends(get_actor),
+    actor: Actor = Depends(require_finalize_dep),
     conn=Depends(get_conn),
     settings=Depends(get_settings),
 ):
@@ -113,7 +120,7 @@ def unfinalize_image(
 @router.post("/images/finalize-batch")
 def finalize_batch(
     body: BatchIdsBody,
-    actor: Actor = Depends(get_actor),
+    actor: Actor = Depends(require_finalize_dep),
     conn=Depends(get_conn),
     settings=Depends(get_settings),
 ):
@@ -123,7 +130,7 @@ def finalize_batch(
 @router.post("/images/unfinalize-batch")
 def unfinalize_batch(
     body: BatchIdsBody,
-    actor: Actor = Depends(get_actor),
+    actor: Actor = Depends(require_finalize_dep),
     conn=Depends(get_conn),
     settings=Depends(get_settings),
 ):
@@ -145,7 +152,7 @@ def list_finalized(
 @router.get("/images/{iid}/download")
 def download_image(
     iid: int,
-    actor: Actor = Depends(get_actor),
+    actor: Actor = Depends(require_owner_dep),
     conn=Depends(get_conn),
     settings=Depends(get_settings),
 ):
@@ -155,7 +162,7 @@ def download_image(
 @router.get("/folders/{fid}/finalized/export")
 def export_finalized(
     fid: int,
-    actor: Actor = Depends(get_actor),
+    actor: Actor = Depends(require_owner_dep),
     conn=Depends(get_conn),
     settings=Depends(get_settings),
 ):

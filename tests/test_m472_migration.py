@@ -64,6 +64,8 @@ def test_migration_004_on_clean_db(tmp_path, monkeypatch):
         model_cols = {r["name"] for r in conn.execute("PRAGMA table_info(model_configs)")}
         for c in ("provider_config_id", "remote_model_id", "model_source", "unit_price_cents", "price_source"):
             assert c in model_cols
+        ledger_cols = {r["name"] for r in conn.execute("PRAGMA table_info(usage_ledger)")}
+        assert "reconcile_error" in ledger_cols  # F06：对账错误字段
         # 种子占位模型标 placeholder
         srcs = {r["key"]: r["model_source"] for r in conn.execute("SELECT key, model_source FROM model_configs")}
         assert srcs["auto-route"] == "placeholder" and srcs["seedream-readonly"] == "placeholder"
@@ -86,6 +88,11 @@ def test_migration_004_on_clean_db(tmp_path, monkeypatch):
             conn.execute("DELETE FROM usage_ledger")
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute("UPDATE usage_ledger SET model_key='x'")
+        # F05：id 也在不可变列（WHEN 补 NEW.id IS NOT OLD.id）
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("UPDATE usage_ledger SET id=id+1000")
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("UPDATE usage_ledger SET unit_price_cents=999")
         # 仅可变列允许更新
         conn.execute("UPDATE usage_ledger SET status='partial', succeeded_n=1, amount_cents=5, uncertain_mark=1 WHERE generation_id=?", (gid,))
         # folder_finalized_versions 不可变

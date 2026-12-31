@@ -93,8 +93,8 @@ def get_generation(gid: int, conn=Depends(get_conn)):
 
 
 @router.post("/generations/{gid}/cancel")
-def cancel_generation(gid: int, conn=Depends(get_conn)):
-    return gen_svc.cancel_generation(conn, gid)
+def cancel_generation(gid: int, conn=Depends(get_conn), settings=Depends(get_settings)):
+    return gen_svc.cancel_generation(conn, gid, settings=settings)
 
 
 @router.post("/generations/{gid}/retry", status_code=202)

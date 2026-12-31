@@ -146,9 +146,25 @@ def test_ac37_annotation_create_validation(wb, mock_http):
         )
         assert rb.status_code == 403 and rb.json()["error"]["code"] == "owner_only"
         assert len(c.get("/api/wb/images/%d/annotations" % iid).json()["items"]) == 2
-        # 非成功图不可批注
-        ctx_fail = quick_generated_image(c, mock_http, project_name="失败项目", folder_name="失败文件夹", capabilities={"modes": ["t2i"]})
-        assert ctx_fail  # 正常；失败图在 image_detail 测试覆盖
+        # 非成功图不可批注（真实失败批次：假服务商对 gpt-image-1 返回 400）
+        from fake_provider_server import setup_provider_server
+        from wb_helpers import create_provider_model, images_of_group, submit_group, wait_group
+
+        setup_provider_server(mock_http, models=[{"id": "gpt-image-1"}], fail_models=["gpt-image-1"])
+        _p, key_fail, _m = create_provider_model(
+            c, mock_http.url, template="openai_compat", name="失败批注模型", remote_id="gpt-image-1"
+        )
+        sub = submit_group(c, ctx["fid"], [{"model_key": key_fail, "n": 1}], version_id=ctx["version"]["id"])
+        assert sub.status_code == 202, sub.text
+        wait_group(c, sub.json()["group"]["id"])
+        failed_img = images_of_group(c, sub.json()["group"]["id"])[0]
+        assert failed_img["status"] == "failed"
+        rf = c.post(
+            "/api/wb/images/%d/annotations" % failed_img["id"],
+            json={"shape": "rect", "geometry": {"x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2}, "text": "失败图不该可批注"},
+        )
+        assert rf.status_code == 409 and rf.json()["error"]["code"] == "image_not_success"
+        assert c.get("/api/wb/images/%d/annotations" % failed_img["id"]).json()["items"] == []
 
 
 def test_ac38_annotation_normalized_coords(wb, mock_http):

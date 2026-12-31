@@ -343,3 +343,159 @@ def test_ac106_owner_only_endpoints_three_state(wb, mock_http):
         assert r_origin.status_code == 400 and r_origin.json()["error"]["code"] == "invalid_origin"
         r_bot = c2.post("/api/wb/images/%d/finalize" % iid, headers=bot("未授权bot"))
         assert r_bot.status_code == 403 and r_bot.json()["error"]["code"] == "finalize_not_authorized"
+
+
+def test_f01_guard_before_validation_bot_403_owner_422(wb):
+    """F01：守卫先于 FastAPI/Pydantic 参数校验——未授权 bot 带畸形参数仍 403（非 422）；主人同请求 422。"""
+    with wb.client() as c:
+        settings_before = c.get("/api/wb/settings").json()
+        projects_before = c.get("/api/wb/projects").json()
+        providers_before = c.get("/api/wb/providers").json()
+
+        bot_owner_only = [
+            ("GET", "/api/wb/settings?history_limit=abc", None),
+            ("PUT", "/api/wb/settings/chat-assistant", {"name": 123}),
+            ("PUT", "/api/wb/settings/finalize-grants", {"mode": 123}),
+            ("POST", "/api/wb/providers", {"template": 123, "api_key": 1}),
+            ("PATCH", "/api/wb/providers/notanint", {"name": 123}),
+            ("PUT", "/api/wb/providers/notanint/key", {"api_key": 123}),
+            ("DELETE", "/api/wb/providers/notanint/key", None),
+            ("POST", "/api/wb/providers/notanint/test", None),
+            ("POST", "/api/wb/providers/notanint/pull", None),
+            ("GET", "/api/wb/providers/notanint/candidates?only=bogus", None),
+            ("POST", "/api/wb/providers/notanint/models", {"selections": "bad"}),
+            ("POST", "/api/wb/images/notanint/annotations", {"shape": "bad", "text": 123}),
+            ("PATCH", "/api/wb/annotations/notanint", {"text": 123}),
+            ("DELETE", "/api/wb/annotations/notanint", None),
+            ("POST", "/api/wb/review-requests", {"images": "bad"}),
+            ("POST", "/api/wb/folders/abc/messages/xyz/retry", {}),
+            ("PATCH", "/api/wb/drafts/abc", {"positive": 123}),
+            ("POST", "/api/wb/drafts/abc/discard", {}),
+            ("POST", "/api/wb/folders/abc/finalize", {"draft_id": "x"}),
+            ("POST", "/api/wb/images/notanint/review/seen", None),
+            ("POST", "/api/wb/images/notanint/review/return", {"note": 123}),
+            ("GET", "/api/wb/images/notanint/download", None),
+            ("GET", "/api/wb/folders/abc/finalized/export", None),
+            ("POST", "/api/wb/models/foo/enable", {"enabled": "zzz"}),
+            ("POST", "/api/wb/models/foo/test", None),
+        ]
+        for method, path, payload in bot_owner_only:
+            r = c.request(method, path, json=payload, headers=bot("越权bot"))
+            assert r.status_code == 403, (method, path, r.text)
+            assert r.json()["error"]["code"] == "owner_only", (method, path, r.text)
+        # 定稿/取消定稿/批量定稿：未授权 bot 在参数校验前 403 finalize_not_authorized
+        for method, path, payload in (
+            ("POST", "/api/wb/images/notanint/finalize", None),
+            ("DELETE", "/api/wb/images/notanint/finalize", None),
+            ("POST", "/api/wb/images/finalize-batch", {"image_ids": "bad"}),
+            ("POST", "/api/wb/images/unfinalize-batch", {"image_ids": "bad"}),
+        ):
+            r = c.request(method, path, json=payload, headers=bot("越权bot"))
+            assert r.status_code == 403, (method, path, r.text)
+            assert r.json()["error"]["code"] == "finalize_not_authorized", (method, path, r.text)
+        # 仅 bot 可调的 F2/F3：主人（含畸形 body）→ 403 bot_identity_required
+        for path, payload in (
+            ("/api/wb/images/notanint/review/request", {"note": 123}),
+            ("/api/wb/images/notanint/review/withdraw", None),
+        ):
+            r = c.post(path, json=payload)
+            assert r.status_code == 403 and r.json()["error"]["code"] == "bot_identity_required", (path, r.text)
+        # 非助手 bot 发消息：先于 body 校验 → 403 not_chat_assistant
+        r = c.post("/api/wb/folders/abc/messages", json={"body": 123}, headers=bot("路人bot"))
+        assert r.status_code == 403 and r.json()["error"]["code"] == "not_chat_assistant"
+        # 以上 bot 请求无任何状态变更
+        assert c.get("/api/wb/settings").json() == settings_before
+        assert c.get("/api/wb/projects").json() == projects_before
+        assert c.get("/api/wb/providers").json() == providers_before
+        # 主人同一畸形请求仍需 422（参数校验仍生效）
+        for method, path, payload in (
+            ("GET", "/api/wb/settings?history_limit=abc", None),
+            ("PUT", "/api/wb/settings/chat-assistant", {"name": 123}),
+            ("PUT", "/api/wb/providers/notanint/key", {"api_key": 123}),
+            ("POST", "/api/wb/images/notanint/annotations", {"shape": "rect", "text": "x"}),
+            ("POST", "/api/wb/images/finalize-batch", {"image_ids": "bad"}),
+            ("POST", "/api/wb/folders/abc/finalize", {"draft_id": "x"}),
+            ("POST", "/api/wb/models/auto-route/enable", {"enabled": "zzz"}),
+        ):
+            r = c.request(method, path, json=payload)
+            assert r.status_code == 422, (method, path, r.status_code, r.text)
+            assert r.json()["error"]["code"] == "validation_error", (method, path, r.text)
+
+
+def test_ac105_wb_file_routes_path_traversal_negative(wb, mock_http):
+    """F17：/api/wb 文件路由（原图/overlay/下载/导出）路径穿越负例：../、绝对路径、符号链接、URL 编码。"""
+    import base64
+    import os
+
+    with wb.client() as c:
+        ctx = quick_generated_image(c, mock_http)
+        iid, fid = ctx["image"]["id"], ctx["fid"]
+        ann = create_annotation(c, iid, "穿越负例批注")
+        rr = c.post(
+            "/api/wb/review-requests",
+            json={"images": [{"image_id": iid, "annotation_ids": [ann["id"]], "overlay_preview_png_base64": base64.b64encode(make_png(8, 8)).decode()}]},
+        ).json()["review_request"]
+        assert c.post("/api/wb/images/%d/finalize" % iid).status_code == 200
+
+        def run_sql(sql, *args):
+            conn = sqlite3.connect(str(wb.home / "workbench.sqlite3"))
+            try:
+                conn.execute(sql, args)
+                conn.commit()
+            finally:
+                conn.close()
+
+        conn = sqlite3.connect(str(wb.home / "workbench.sqlite3"))
+        try:
+            orig_rel = conn.execute("SELECT output_rel_path FROM generation_items WHERE id=?", (iid,)).fetchone()[0]
+            orig_overlay = conn.execute(
+                "SELECT overlay_rel_path FROM review_request_items WHERE review_request_id=? AND seq=1", (rr["id"],)
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        assert orig_rel and orig_overlay
+        # 1) ../ 相对穿越 / 绝对路径 / 复合穿越：原图、下载、导出均 400 invalid_path
+        for bad in ("../../../../etc/passwd", "/etc/passwd", "outputs/../../../etc/passwd"):
+            run_sql("UPDATE generation_items SET output_rel_path=? WHERE id=?", bad, iid)
+            rf = c.get("/api/wb/images/%d/file" % iid)
+            assert rf.status_code == 400 and rf.json()["error"]["code"] == "invalid_path", (bad, rf.text)
+            assert "root:" not in rf.text
+            rd = c.get("/api/wb/images/%d/download" % iid)
+            assert rd.status_code == 400 and rd.json()["error"]["code"] == "invalid_path", (bad, rd.text)
+            rexp = c.get("/api/wb/folders/%d/finalized/export" % fid)
+            assert rexp.status_code == 400 and rexp.json()["error"]["code"] == "invalid_path", (bad, rexp.text)
+        # 2) 符号链接逃逸（realpath 前缀校验）：不得读出库外文件
+        outside = wb.tmp / "outside-secret-472.txt"
+        outside.write_text("TOP-SECRET-OUTSIDE-472", encoding="utf-8")
+        link = wb.home / "outputs" / "evil-472.png"
+        if link.exists() or link.is_symlink():
+            link.unlink()
+        os.symlink(str(outside), str(link))
+        run_sql("UPDATE generation_items SET output_rel_path=? WHERE id=?", "outputs/evil-472.png", iid)
+        rf = c.get("/api/wb/images/%d/file" % iid)
+        assert rf.status_code == 400 and rf.json()["error"]["code"] == "invalid_path"
+        assert "TOP-SECRET-OUTSIDE-472" not in rf.text
+        rd = c.get("/api/wb/images/%d/download" % iid)
+        assert rd.status_code == 400 and "TOP-SECRET-OUTSIDE-472" not in rd.text
+        # 恢复合法产物路径
+        run_sql("UPDATE generation_items SET output_rel_path=? WHERE id=?", orig_rel, iid)
+        assert c.get("/api/wb/images/%d/file" % iid).status_code == 200
+        assert c.get("/api/wb/images/%d/download" % iid).status_code == 200
+        # 3) overlay 路径穿越：按图片与按评审条目均 400，不泄露系统文件
+        run_sql("UPDATE review_request_items SET overlay_rel_path=? WHERE review_request_id=?", "../../../../etc/passwd", rr["id"])
+        ov = c.get("/api/wb/images/%d/overlay" % iid)
+        assert ov.status_code == 400 and ov.json()["error"]["code"] == "invalid_path" and "root:" not in ov.text
+        ov2 = c.get("/api/wb/review-requests/%d/items/1/overlay" % rr["id"])
+        assert ov2.status_code == 400 and ov2.json()["error"]["code"] == "invalid_path" and "root:" not in ov2.text
+        run_sql("UPDATE review_request_items SET overlay_rel_path=? WHERE review_request_id=?", orig_overlay, rr["id"])
+        assert c.get("/api/wb/images/%d/overlay" % iid).status_code == 200
+        # 4) URL 编码/畸形路径参数：不得匹配到有效路由或读出文件
+        for path in (
+            "/api/wb/images/..%2F..%2Fetc%2Fpasswd/file",
+            "/api/wb/images/%2e%2e%2fetc%2fpasswd/file",
+            "/api/wb/folders/..%2Fetc/finalized/export",
+            "/api/wb/review-requests/..%2Fetc/items/1/overlay",
+        ):
+            r = c.get(path)
+            assert r.status_code in (400, 404, 422), (path, r.status_code, r.text)
+            assert "root:" not in r.text

@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import os
@@ -270,15 +271,33 @@ def main() -> int:
                 {x["remote_id"]: x["already_imported"] for x in cands["candidates"]}[REMOTE_A] is True,
                 "候选已导入标记",
             )
-            # 密钥生命周期：清除 → 模型不列、提交 409；恢复 → 重新可用（只入不返）
+            # 密钥生命周期（DEF-01 / AC-99）：清除 → 未配置；同一服务商 PUT /key（可带 base_url）恢复；不产生重复 provider
+            providers_before = len(c.get("/api/wb/providers").json()["providers"])
             dk = c.delete("/api/wb/providers/%d/key" % pid_a)
             check(dk.status_code == 200 and dk.json()["secret"] == {"configured": False, "masked_tail": None}, "清除 key")
             check(key_a not in [m["key"] for m in c.get("/api/wb/models").json()["models"]], "清除 key 后模型不列")
             check(c.get("/api/wb/providers").text.count(TEST_API_KEY) == 0, "服务商列表不含明文 key")
-            pk = c.put("/api/wb/providers/%d/key" % pid_a, json={"api_key": TEST_API_KEY})
+            check(len(c.get("/api/wb/providers").json()["providers"]) == providers_before, "清除 key 不新增/删除 provider")
+            # 模拟 UI 未配置卡 [配置 API key]：同一 provider 的 PUT /key（携带当前 base_url）
+            pk = c.put("/api/wb/providers/%d/key" % pid_a, json={"api_key": TEST_API_KEY, "base_url": fake.url, "run_test_pull": True})
             sentinel_texts.append(pk.text)
-            check(pk.status_code == 200 and pk.json()["test"]["status"] == "ok", "恢复 key 并测试")
+            check(pk.status_code == 200 and pk.json()["test"]["status"] == "ok", "恢复 key 并测试（同一服务商 PUT /key）")
             check(key_a in [m["key"] for m in c.get("/api/wb/models").json()["models"]], "恢复 key 后模型可用")
+            check(len(c.get("/api/wb/providers").json()["providers"]) == providers_before, "重配 key 不产生重复 provider")
+            # 失败重试带新 base_url 生效：先提交错误 base_url → 测试失败；再带正确 base_url 重试 → 成功并回写
+            bad_base = fake.url + "/badpath"
+            pk_bad = c.put("/api/wb/providers/%d/key" % pid_a, json={"api_key": TEST_API_KEY, "base_url": bad_base, "run_test_pull": True})
+            check(pk_bad.status_code == 200 and pk_bad.json()["test"]["status"] == "failed", "错误 base_url 测试失败")
+            check(c.get("/api/wb/providers").json()["providers"][0]["base_url"] == bad_base, "失败时 base_url 已记录")
+            pk_retry = c.put("/api/wb/providers/%d/key" % pid_a, json={"api_key": TEST_API_KEY, "base_url": fake.url, "run_test_pull": True})
+            check(pk_retry.status_code == 200 and pk_retry.json()["test"]["status"] == "ok", "带正确 base_url 重试成功")
+            check(c.get("/api/wb/providers").json()["providers"][0]["base_url"] == fake.url, "重试后 base_url 回写")
+            check(len(c.get("/api/wb/providers").json()["providers"]) == providers_before, "失败重试不产生重复 provider")
+            # 再次清除/重配可重复
+            check(c.delete("/api/wb/providers/%d/key" % pid_a).status_code == 200, "再次清除 key")
+            pk2 = c.put("/api/wb/providers/%d/key" % pid_a, json={"api_key": TEST_API_KEY, "base_url": fake.url, "run_test_pull": True})
+            check(pk2.status_code == 200 and pk2.json()["test"]["status"] == "ok", "再次重配成功")
+            check(len(c.get("/api/wb/providers").json()["providers"]) == providers_before, "重复重配不新增 provider")
             # 停用/启用
             check(c.post("/api/wb/models/%s/enable" % key_u, json={"enabled": False}).status_code == 200, "停用模型")
             check(key_u not in [m["key"] for m in c.get("/api/wb/models").json()["models"]], "停用后不列")
@@ -376,6 +395,11 @@ def main() -> int:
             # 失败图：可看记录，操作被禁用
             dfail = c.get("/api/wb/images/%d" % img_fail).json()["image"]
             check(dfail["status"] == "failed" and dfail["actions_allowed"]["finalize"] is False, "失败图禁用操作")
+            # F-01：失败原因可读中文（服务商返回原文），不含 dict repr / http_json 黑话
+            emsg_fail = dfail["batch"]["error_message"] or ""
+            check("服务商返回错误：model rejected: gpt-image-1" in emsg_fail, "失败原因可读中文")
+            check("{" not in emsg_fail and "}" not in emsg_fail and "http_json" not in emsg_fail, "失败原因无技术黑话")
+            check("失败或取消" in (dfail["batch"]["amount_formula"] or ""), "失败图金额公式口径可读")
             check(c.get("/api/wb/images/%d/file" % img_fail).status_code == 404, "失败图无产物")
             check(c.put("/api/wb/images/%d/good" % img_fail, json={"good": True}).status_code == 409, "失败图不能标记")
 
@@ -388,6 +412,11 @@ def main() -> int:
             check(det["prompt"]["positive"].startswith("E2E 通用提示词 v1"), "详情提示词全文")
             check(det["batch"]["unit_price_cents"] == 12 and det["batch"]["amount_cents"] == 24, "详情价格=流水")
             check("¥0.24" in det["batch"]["amount_formula"] or "0.24" in det["batch"]["amount_formula"], "金额公式/口径")
+            check(det["api_params"]["amount_formula"] == det["batch"]["amount_formula"], "F07 详情 api_params 下发金额公式")
+            g_det = c.get("/api/wb/generations/%d" % det["generation_id"]).json()["generation"]
+            check(g_det["api_params"]["amount_formula"] == det["batch"]["amount_formula"], "F07 批次详情 api_params 下发金额公式")
+            check(g_det["amount_formula"] == det["batch"]["amount_formula"], "F07 批次详情顶层金额公式一致")
+            check(det["actions_allowed"]["review_request"] is False, "F02 主人 actions_allowed.review_request=false")
             ap = det["api_params"]
             check(ap["recorded"]["size"] == "2K" and ap["recorded"]["seed"] == 12345, "recorded 参数")
             check(ap["recorded"]["n"] == 2 and ap["recorded"]["mode"] == "t2i", "recorded n/mode")
@@ -449,7 +478,11 @@ def main() -> int:
             ov = c.get(rimg["overlay_url"])
             check(ov.status_code == 200 and ov.content == base64.b64decode(overlay_b64(16, 10)), "overlay 字节")
             check(ov.content != orig_sha and c.get("/api/wb/images/%d/file" % img_a).content == orig_sha, "原图不变、叠加图另存")
-            check(rimg["overlay"]["sha256"] and rimg["overlay"]["width"] == 16, "overlay 元信息")
+            check(
+                rimg["overlay"]["sha256"] == hashlib.sha256(base64.b64decode(overlay_b64(16, 10))).hexdigest()
+                and rimg["overlay"]["width"] == 16 and rimg["overlay"]["height"] == 10,
+                "overlay 元信息（sha256/宽高）",
+            )
             # 第二个文件夹：建版本 + 生成 1 张（使用 B），用于跨文件夹对比/评审落点
             H.assistant_post(c, fid2, "管家", body="二文件夹草稿", draft={"positive": "E2E 文件夹二提示词", "negative": ""}, token="e2e-f2-draft")
             d2 = c.get("/api/wb/folders/%d/drafts" % fid2).json()["items"][0]

@@ -148,8 +148,8 @@ export async function render(ctx) {
         if (res && res.chat_assistant) settings.chat_assistant = res.chat_assistant;
         else settings.chat_assistant = { ...(settings.chat_assistant || {}), name };
         const toastText = prev
-          ? `已保存。所有文件夹的对话对象已切换为「${name}」`
-          : `已保存。所有文件夹的对话对象为「${name}」`;
+          ? `已保存。所有文件夹的对话助手已切换为「${name}」`
+          : `已保存。所有文件夹的对话助手为「${name}」`;
         toast(toastText, { kind: 'ok' });
         await reloadSettings();
       } catch (err) {

@@ -91,6 +91,8 @@ export function openProviderKeyDialog({ mode, template, provider, onSubmit, onDo
       class: 'input', type: 'text', placeholder: '例如：https://example.com/v1', autocomplete: 'off', spellcheck: 'false',
       'aria-label': 'base URL（必填）',
     });
+    // DEF-01：已存在但未配置 key 的服务商，回填当前 base URL（可改后经 PUT /key 一并提交）
+    if (provider && provider.base_url) input.value = provider.base_url;
     const err = h('div', { class: 'field-error', role: 'alert', hidden: true });
     return {
       input, err,
@@ -196,9 +198,17 @@ export function openProviderKeyDialog({ mode, template, provider, onSubmit, onDo
       state.busy = false;
       setBusy(false);
       errorBox.hidden = false;
-      const prefix = result && result.kind === 'api' ? '保存失败：' : '测试失败：';
+      const kind = result && result.kind;
+      const prefix = kind === 'api'
+        ? '保存失败：'
+        : kind === 'saved_test_failed'
+          ? '已保存服务商与 API key，但测试失败：'
+          : '测试失败：';
       errorText.textContent = `${prefix}${(result && result.error) || '未知原因'}`;
-      // 若保存后测试失败，重试走更换 key（同一 provider）
+      if (kind === 'saved_test_failed') {
+        errorText.textContent += '（可修改 base URL 后点「重试」；重试将配置同一服务商，不新建记录）';
+      }
+      // 若保存后测试失败，重试走同一 provider 的 PUT /key（不新建 provider）
       if (result && result.providerId) state.providerId = result.providerId;
     } catch (err) {
       state.busy = false;
@@ -308,8 +318,8 @@ export function createCandidatePanel({
   const candidates = (data && data.candidates) || [];
   const imageCands = candidates.filter((c) => c.kind === 'image');
   const otherCands = candidates.filter((c) => c.kind !== 'image');
-  const importedKeys = new Set((models || []).map((m) => m.remote_model_id || m.model_name || m.key).filter(Boolean));
-  const isAlready = (c) => !!c.already_imported || importedKeys.has(c.remote_id);
+  // F-04：以服务端 `already_imported` 为唯一口径（同一服务商下按 remote_id 判定；跨服务商可各自入库）
+  const isAlready = (c) => !!c.already_imported;
   const root = h('div', { class: 'candidate-panel', dataset: { providerId: String(provider.id) } });
   let showAll = false;
   const edits = new Map(); // remote_id -> { display_name, capabilities }

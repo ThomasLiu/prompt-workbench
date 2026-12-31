@@ -3,7 +3,7 @@ import { api, errorMessage } from '../api.js';
 import {
   h, btn, chip, toast, clear, setPageTitle, errorState, loadingBlock, icon,
   fmtShort, fmtFull, priceText, fmtYuan, itemStatusChip, initiatorChip, initiatorIsBot,
-  reviewStateChip, copyText, absUrl, triggerDownload,
+  reviewStateChip, copyText, absUrl, downloadBlob,
 } from '../ui.js';
 import { navigate, replaceUrl } from '../router.js';
 import {
@@ -505,15 +505,26 @@ export async function render(ctx) {
     quickButtons.push(compareBtn);
     compareBtnEl = compareBtn;
     syncCompareBtn();
-    quickButtons.push(btn('下载', {
+    const downloadBtn = btn('下载', {
       kind: 'secondary', size: 'sm', ariaDisabled: !succeeded || busy,
       title: !succeeded ? disabledTitle('下载') : '',
-      onClick: () => {
+      onClick: async () => {
         if (!succeeded) return;
-        triggerDownload(`/api/wb/images/${image.id}/download`);
-        toast('已开始下载原图', { kind: 'ok' });
+        // F10：校验 HTTP 状态；失败给错误提示（不报成功）
+        downloadBtn.disabled = true;
+        try {
+          const { blob, filename } = await api.fetchBlob(`/api/wb/images/${image.id}/download`, { filename: `image-${image.id}.png` });
+          const name = filename || `image-${image.id}.png`;
+          downloadBlob(blob, name);
+          toast(`已开始下载原图（${name}）`, { kind: 'ok' });
+        } catch (err) {
+          toast(`下载失败：${errorMessage(err)}`, { kind: 'danger' });
+        } finally {
+          downloadBtn.disabled = false;
+        }
       },
-    }));
+    });
+    quickButtons.push(downloadBtn);
     quickButtons.push(btn('复制链接', {
       kind: 'secondary', size: 'sm',
       onClick: copyLink,
@@ -623,8 +634,12 @@ export async function render(ctx) {
       row('本批次成功张数', succ === null ? '—' : `${succ} 张`),
       row('批次总花费', totalText),
     ));
-    if (batch.api_params && batch.api_params.amount_formula) {
-      sec.append(h('div', { class: 'info-desc' }, batch.api_params.amount_formula));
+    // F07：优先读批次详情 api_params.amount_formula（D9），回退 image.batch.amount_formula / image.api_params
+    const formulaText = (batch.api_params && batch.api_params.amount_formula)
+      || batch.amount_formula
+      || (image.api_params && image.api_params.amount_formula);
+    if (formulaText) {
+      sec.append(h('div', { class: 'info-desc' }, formulaText));
     }
     let note;
     if (image.status === 'failed' || image.status === 'canceled') note = '失败：不计费。';

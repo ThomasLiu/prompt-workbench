@@ -466,3 +466,107 @@ def test_ac94_usage_persists_after_restart(wb, mock_http):
         assert c2.get("/api/wb/usage/summary").json() == before_sum
         # 可重算一致：分组之和仍等于 totals
         _all_dim_summary_equal(c2.get("/api/wb/usage/summary").json())
+
+
+def test_f06_ledger_sync_failure_not_silent_and_recovers(wb, mock_http, monkeypatch):
+    """F06：账本同步失败不得静默吞错——落 reconcile_error + audit_events + ERROR 日志；恢复后自愈清除。"""
+    from workbench.db import connect as db_connect
+    from workbench.services import generations as gen_svc
+    from workbench.services import wb_usage as wb_usage_svc
+
+    with wb.client() as c:
+        ctx = quick_generated_image(c, mock_http)
+        gid = ctx["image"]["generation_id"]
+        assert c.get("/api/wb/usage/ledger").json()["total"] == 1
+        settings = c.app.state.settings
+    conn = db_connect(settings)
+    try:
+        orig_sync = wb_usage_svc.ledger_sync_batch
+
+        def boom_sync(conn_, gid_):
+            raise RuntimeError("injected ledger failure")
+
+        monkeypatch.setattr(wb_usage_svc, "ledger_sync_batch", boom_sync)
+        status = gen_svc.finalize_generation(conn, gid, settings=settings, source="unit_inject")
+        assert status == "succeeded"  # 批次状态仍落库，不因账本失败回滚/抛错
+        led = conn.execute("SELECT reconcile_error, status FROM usage_ledger WHERE generation_id=?", (gid,)).fetchone()
+        assert "injected ledger failure" in (led["reconcile_error"] or "")
+        audit = conn.execute(
+            "SELECT detail_json FROM audit_events WHERE action='ledger.reconcile_error' AND entity_id=?", (str(gid),)
+        ).fetchall()
+        assert len(audit) == 1
+        detail = json.loads(audit[0]["detail_json"])
+        assert detail["generation_id"] == gid and detail["source"].startswith("unit_inject")
+        log_text = (wb.home / "logs" / "workbench.log").read_text(encoding="utf-8")
+        assert "ledger_reconcile_error generation_id=%d source=unit_inject" % gid in log_text
+        # 对账可见：流水行带 reconcile_error 字段
+        monkeypatch.setattr(wb_usage_svc, "ledger_sync_batch", orig_sync)
+        # 恢复后再次同步 → reconcile_error 自动清除（自愈）
+        gen_svc.finalize_generation(conn, gid, settings=settings, source="unit_recover")
+        led2 = conn.execute("SELECT reconcile_error FROM usage_ledger WHERE generation_id=?", (gid,)).fetchone()
+        assert led2["reconcile_error"] is None
+    finally:
+        conn.close()
+    # submit 路径注入：ledger_ensure_row 失败 → 仍 202 建批；audit(source=submit) + ERROR 日志；终态同步自愈补插
+    from conftest import wait_for_generation
+
+    with wb.client() as c:
+        pid = c.post("/api/prompts", json={"title": "F06 旧库", "positive": "F06 旧库正向"}).json()["prompt"]["id"]
+        orig_ensure = wb_usage_svc.ledger_ensure_row
+
+        def boom_ensure(conn_, gid_):
+            raise RuntimeError("injected ensure failure")
+
+        monkeypatch.setattr(wb_usage_svc, "ledger_ensure_row", boom_ensure)
+        r = c.post(
+            "/api/generations",
+            json={"prompt_id": pid, "model_key": "auto-route", "n": 1, "params": {"size": "1.5K"}, "client_token": "f06-legacy-1"},
+        )
+        assert r.status_code == 202, r.text
+        gid2 = r.json()["generation_id"]
+        log_text = (wb.home / "logs" / "workbench.log").read_text(encoding="utf-8")
+        assert "ledger_reconcile_error generation_id=%d source=submit" % gid2 in log_text
+        conn2 = db_connect(settings)
+        try:
+            audit2 = conn2.execute(
+                "SELECT detail_json FROM audit_events WHERE action='ledger.reconcile_error' AND entity_id=?", (str(gid2),)
+            ).fetchall()
+            assert len(audit2) >= 1 and json.loads(audit2[0]["detail_json"])["source"] == "submit"
+            assert conn2.execute("SELECT COUNT(*) FROM usage_ledger WHERE generation_id=?", (gid2,)).fetchone()[0] == 0
+        finally:
+            conn2.close()
+        monkeypatch.setattr(wb_usage_svc, "ledger_ensure_row", orig_ensure)
+        wait_for_generation(c, gid2)
+        rows = c.get("/api/wb/usage/ledger?model=auto-route").json()
+        assert any(x["generation_id"] == gid2 for x in rows["items"])  # 终态 ledger_sync_batch 自愈补插
+
+
+def test_f15_amount_formula_consistent_for_uncertain_partial_failed():
+    """F15：amount_formula 对 uncertain/partial/failed 文案算术自洽。"""
+    from workbench.services import wb_images
+
+    def formula(ledger, gen):
+        return wb_images.amount_formula(ledger, gen)
+
+    # 不确定（无成功、不确定 1 张）
+    g1 = {"id": 1, "requested_n": 1, "status": "failed"}
+    l1 = {"status": "uncertain", "succeeded_n": 0, "uncertain_n": 1, "unit_price_cents": 20, "amount_cents": 20, "uncertain_mark": 1}
+    t1 = formula(l1, g1)
+    assert t1 == "单价 ¥0.20 × 不确定 1 张 = ¥0.20（按预估待核对）"
+    assert "成功 0 张" not in t1 and "成功" not in t1
+    # 部分成功且含不确定（成功 2 + 不确定 1）
+    g2 = {"id": 2, "requested_n": 3, "status": "partial"}
+    l2 = {"status": "partial", "succeeded_n": 2, "uncertain_n": 1, "unit_price_cents": 12, "amount_cents": 36, "uncertain_mark": 1}
+    assert formula(l2, g2) == "单价 ¥0.12 × (成功 2 张 + 不确定 1 张) = ¥0.36（含不确定项，按预估待核对）"
+    # 部分失败（成功 2，失败 1，无不确定）
+    g3 = {"id": 3, "requested_n": 3, "status": "partial"}
+    l3 = {"status": "partial", "succeeded_n": 2, "uncertain_n": 0, "unit_price_cents": 12, "amount_cents": 24, "uncertain_mark": 0}
+    assert formula(l3, g3) == "单价 ¥0.12 × 成功 2 张 = ¥0.24（另有 1 张未成功，不计费）"
+    # 失败/取消
+    g4 = {"id": 4, "requested_n": 1, "status": "failed"}
+    l4 = {"status": "failed", "succeeded_n": 0, "uncertain_n": 0, "unit_price_cents": 12, "amount_cents": 0, "uncertain_mark": 0}
+    assert formula(l4, g4) == "失败或取消：不计费（成功 0 张 = ¥0.00）"
+    # 成功（沿用原口径）
+    g5 = {"id": 5, "requested_n": 2, "status": "succeeded"}
+    l5 = {"status": "succeeded", "succeeded_n": 2, "uncertain_n": 0, "unit_price_cents": 12, "amount_cents": 24, "uncertain_mark": 0}
+    assert formula(l5, g5) == "单价 ¥0.12 × 成功 2 张 = ¥0.24"

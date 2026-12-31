@@ -287,8 +287,11 @@ export function createChatPanel({
           btn('重试', { kind: 'ghost', size: 'sm', onClick: () => retryMessage(message) }),
         ));
       } else if (message.delivery_status === 'not_applicable') {
+        // F09：not_applicable 也允许重试（同一消息、C3；设置对话助手后重试即投递）
         wrap.append(h('div', { class: 'msg-status' },
-          message.delivery_error || '尚未设置对话助手，消息未发送。'));
+          message.delivery_error || '尚未设置对话助手，消息未发送。',
+          btn('重试', { kind: 'ghost', size: 'sm', onClick: () => retryMessage(message) }),
+        ));
       }
     }
     return wrap;
@@ -363,13 +366,17 @@ export function createChatPanel({
     input.style.height = `${Math.min(input.scrollHeight || 40, 160)}px`;
   }
 
+  // F12：发送未决（网络/超时/5xx）后重发复用同一 client_token，直到明确成功或 4xx，避免重复落库
+  let pendingSend = null;
   async function sendMessage() {
     const text = input.value.trim();
     if (!text || state.sending || !state.assistantSet) return;
     state.sending = true;
     state.sendError = '';
     updateComposer();
-    const token = makeClientToken('chat');
+    const reuse = pendingSend && pendingSend.text === text;
+    const token = reuse ? pendingSend.token : makeClientToken('chat');
+    pendingSend = { text, token };
     const optimistic = {
       id: `tmp-${Date.now()}`, sender_type: 'owner', sender_name: '主人', kind: 'text',
       body: text, delivery_status: 'pending', created_at: new Date().toISOString(), client_token: token,
@@ -381,6 +388,7 @@ export function createChatPanel({
       const res = await api.post(`/api/wb/folders/${folderId}/messages`, { body: text, client_token: token });
       const idx = state.messages.indexOf(optimistic);
       if (idx >= 0) state.messages.splice(idx, 1, res.message); else state.messages.push(res.message);
+      pendingSend = null; // 明确成功（含 200 duplicate 返回既有消息）→ 不再复用该 token
       input.value = '';
       autoGrow();
       state.sending = false;
@@ -392,6 +400,9 @@ export function createChatPanel({
     } catch (err) {
       const idx = state.messages.indexOf(optimistic);
       if (idx >= 0) state.messages.splice(idx, 1);
+      // 仅明确 4xx（服务端拒绝、未落库）丢弃 token；网络/超时/5xx 保留 pendingSend，重发复用同一 client_token
+      const status = Number(err && err.status) || 0;
+      if (status >= 400 && status < 500) pendingSend = null;
       state.sending = false;
       state.sendError = `发送失败：${errorMessage(err)}`;
       input.value = text;

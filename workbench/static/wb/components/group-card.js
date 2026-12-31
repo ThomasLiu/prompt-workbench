@@ -2,7 +2,7 @@
 import { api, errorMessage } from '../api.js';
 import {
   h, btn, chip, toast, emptyState, fmtShort, fmtYuan, originChip, finalizedChip,
-  initiatorIsBot, initiatorChip, downloadBlob, triggerDownload, safeFilename, todayKey, spinner, appendChildren,
+  initiatorIsBot, initiatorChip, downloadBlob, safeFilename, todayKey, spinner, appendChildren,
 } from '../ui.js';
 import { renderImageCard, imageChips, createCompareCheckbox } from './image-card.js';
 import { openReturnDialog, markSeen } from './mark-controls.js';
@@ -178,7 +178,20 @@ export function renderFinalizedTabContent({
     });
     const downloadBtn = btn('下载原图', {
       kind: 'secondary', size: 'sm',
-      onClick: () => { triggerDownload(`/api/wb/images/${image.id}/download`); toast('已开始下载原图', { kind: 'ok' }); },
+      onClick: async () => {
+        // F10：校验 HTTP 状态；失败给出错误提示，不再无条件报「已开始下载」
+        downloadBtn.disabled = true;
+        try {
+          const { blob, filename } = await api.fetchBlob(`/api/wb/images/${image.id}/download`, { filename: `image-${image.id}.png` });
+          const name = filename || `image-${image.id}.png`;
+          downloadBlob(blob, name);
+          toast(`已开始下载原图（${name}）`, { kind: 'ok' });
+        } catch (err) {
+          toast(`下载失败：${errorMessage(err)}`, { kind: 'danger' });
+        } finally {
+          downloadBtn.disabled = false;
+        }
+      },
     });
     const versionChip = image.prompt_source === 'bot_draft'
       ? chip('bot 草稿', 'warn')

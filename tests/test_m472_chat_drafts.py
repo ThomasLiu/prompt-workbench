@@ -502,3 +502,24 @@ def test_message_pagination_after_before_limit(wb):
         # limit 上限 200 不报错
         big = c.get("/api/wb/folders/%d/messages?limit=999" % fid).json()
         assert len(big["items"]) == 5
+
+
+def test_f03_cross_folder_message_client_token_idempotent(wb):
+    """F03 同口径：消息 client_token 跨文件夹重复 POST 也返回 200 duplicate 既有消息（不落新消息/不重复投递）。"""
+    with wb.client() as c:
+        pid, fid_a = setup_folder(c, project_name="项目甲", folder_name="文件夹甲")
+        fid_b = create_folder(c, pid, "文件夹乙")["id"]
+        r1 = owner_post_message(c, fid_a, "带 token 的消息", token="cross-msg-token-1")
+        assert r1.status_code == 201
+        mid = r1.json()["message"]["id"]
+        r2 = owner_post_message(c, fid_b, "别处重复 token", token="cross-msg-token-1")
+        assert r2.status_code == 200 and r2.json()["duplicate"] is True
+        assert r2.json()["message"]["id"] == mid
+        # 文件夹乙没有落新消息
+        assert c.get("/api/wb/folders/%d/messages" % fid_b).json()["items"] == []
+        assert len(c.get("/api/wb/folders/%d/messages" % fid_a).json()["items"]) == 1
+        # 非冻结错误码 duplicate_token 已不再使用
+        from pathlib import Path
+
+        src = Path("workbench/services/wb_chat.py").read_text(encoding="utf-8")
+        assert "duplicate_token" not in src

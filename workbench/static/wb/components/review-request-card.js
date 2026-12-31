@@ -4,13 +4,9 @@ import {
   h, chip, btn, spinner, link, fmtShort, fmtFull, initiatorIsBot,
 } from '../ui.js';
 
-const detailCache = new Map();
-
-async function loadDetail(rrid, force = false) {
-  if (!force && detailCache.has(rrid)) return detailCache.get(rrid);
-  const data = await api.get(`/api/wb/review-requests/${rrid}`);
-  detailCache.set(rrid, data);
-  return data;
+// F11：不再使用模块级缓存——每次渲染实时读取，批注变更/重开后不会显示旧详情
+async function loadDetail(rrid) {
+  return api.get(`/api/wb/review-requests/${rrid}`);
 }
 
 const PARAM_ROWS = [
@@ -184,7 +180,7 @@ export function renderReviewRequestCard({ message, hasAssistantReply = false, ag
       while (bodyBox.firstChild) bodyBox.removeChild(bodyBox.firstChild);
       bodyBox.append(h('div', { class: 'rr-status failed' },
         h('span', {}, `评审请求加载失败：${errorMessage(err)}`),
-        btn('重试', { kind: 'secondary', size: 'sm', onClick: () => { detailCache.delete(rrid); renderBody(); } }),
+        btn('重试', { kind: 'secondary', size: 'sm', onClick: () => { renderBody(); } }),
       ));
     });
   }
@@ -195,5 +191,5 @@ export function renderReviewRequestCard({ message, hasAssistantReply = false, ag
 }
 
 export function clearReviewRequestCache() {
-  detailCache.clear();
+  // 兼容导出：已无模块级缓存可清（见 F11）
 }

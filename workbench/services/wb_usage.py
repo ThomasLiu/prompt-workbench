@@ -7,7 +7,7 @@ import sqlite3
 from typing import Any
 
 from ..db import tx
-from ..util import now_iso
+from ..util import now_iso, truncate
 
 AMOUNT_KINDS_FAILED = ("failed", "canceled")
 
@@ -255,7 +255,7 @@ def ledger_sync_batch(conn: sqlite3.Connection, gid: int) -> None:
         pass
     conn.execute(
         """UPDATE usage_ledger SET status=?, succeeded_n=?, uncertain_n=?, amount_cents=?,
-           uncertain_mark=?, finished_at=?, updated_at=? WHERE generation_id=?""",
+           uncertain_mark=?, finished_at=?, updated_at=?, reconcile_error=NULL WHERE generation_id=?""",
         (
             state["status"],
             state["succeeded_n"],
@@ -268,6 +268,51 @@ def ledger_sync_batch(conn: sqlite3.Connection, gid: int) -> None:
         ),
     )
     conn.execute("UPDATE generations SET amount_cents=? WHERE id=?", (state["amount_cents"], int(gid)))
+
+
+def mark_reconcile_error(
+    conn: sqlite3.Connection, gid: int, exc: BaseException, *, source: str = "", settings: Any = None
+) -> str:
+    """F06：对账失败可发现——写 usage_ledger.reconcile_error（有行时）+ audit_events + ERROR 日志。"""
+    msg = truncate("%s: %s" % (type(exc).__name__, exc), 300)
+    try:
+        conn.execute(
+            "UPDATE usage_ledger SET reconcile_error=?, updated_at=? WHERE generation_id=?",
+            (msg, now_iso(), int(gid)),
+        )
+    except Exception:
+        pass
+    try:
+        conn.execute(
+            "INSERT INTO audit_events(ts, entity_type, entity_id, action, detail_json) VALUES (?,?,?,?,?)",
+            (
+                now_iso(),
+                "usage_ledger",
+                str(int(gid)),
+                "ledger.reconcile_error",
+                json.dumps({"generation_id": int(gid), "reason": msg, "source": source}, ensure_ascii=False),
+            ),
+        )
+    except Exception:
+        pass
+    if settings is not None:
+        try:
+            settings.log("ledger_reconcile_error generation_id=%d source=%s error=%s" % (int(gid), source, msg), level=40)
+        except Exception:
+            pass
+    return msg
+
+
+def safe_ledger_sync(
+    conn: sqlite3.Connection, gid: int, *, source: str = "", settings: Any = None
+) -> bool:
+    """同步流水；失败不静默吞错：落 reconcile_error 字段 + audit_events + ERROR 日志，下次同步自动清除。"""
+    try:
+        ledger_sync_batch(conn, gid)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        mark_reconcile_error(conn, gid, exc, source=source, settings=settings)
+        return False
 
 
 # ---------------------------------------------------------------- 查询
@@ -379,6 +424,7 @@ def ledger_row_to_dict(conn: sqlite3.Connection, row: sqlite3.Row | dict) -> dic
         "status": l.get("status"),
         "image_ids": image_ids,
         "first_image_id": (image_ids[0] if image_ids else None),
+        "reconcile_error": l.get("reconcile_error"),
         "links": {
             "generation_url": "/api/wb/generations/%d" % gid,
             "group_url": ("/api/wb/generation-groups/%d" % group_id) if group_id is not None else None,

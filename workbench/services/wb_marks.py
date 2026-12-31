@@ -291,6 +291,12 @@ def finalize_image(conn: sqlite3.Connection, settings: Settings, iid: int, actor
     item = _require_image(conn, iid)
     _require_success(item, "定稿")
     if item["finalized_at"] is not None:
+        # F14：与批量路径一致——主人对已定稿且仍 pending_owner 的图调单张定稿也转 seen（幂等 changed:false）
+        if kind == "owner" and (item["review_state"] or "none") == "pending_owner":
+            ts = now_iso()
+            with tx(conn):
+                _owner_mark_seen_if_pending(conn, int(iid), ts)
+            item = _require_image(conn, iid)
         return {
             "image_id": int(iid),
             "changed": False,

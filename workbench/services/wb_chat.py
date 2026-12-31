@@ -290,16 +290,12 @@ def _validate_annotation_replies(conn: sqlite3.Connection, fid: int, replies: An
 
 # ---------------------------------------------------------------- C2
 def _existing_by_token(conn: sqlite3.Connection, token: str, fid: int) -> sqlite3.Row | None:
-    row = conn.execute("SELECT * FROM folder_messages WHERE client_token=?", (token,)).fetchone()
-    if row is None:
-        return None
-    if int(row["folder_id"]) != int(fid):
-        raise conflict(
-            "duplicate_token",
-            "client_token 已用于其他文件夹的消息",
-            {"message_id": int(row["id"]), "folder_id": int(row["folder_id"])},
-        )
-    return row
+    """client_token 幂等（表级唯一）：已存在即返回既有消息（200 duplicate:true），不新建、不重复投递。
+
+    与 D5 生成组幂等口径一致（F03）：跨文件夹同 token 也返回既有对象，不使用任何非冻结错误码。
+    """
+    _ = fid
+    return conn.execute("SELECT * FROM folder_messages WHERE client_token=?", (token,)).fetchone()
 
 
 def post_message(

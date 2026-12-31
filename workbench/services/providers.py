@@ -330,7 +330,11 @@ def create_provider(conn: sqlite3.Connection, settings: Settings, body: dict[str
         "SELECT id FROM provider_configs WHERE template=? AND name=?", (template, name)
     ).fetchone()
     if dup is not None:
-        raise conflict("provider_name_taken", "该模板下已存在同名服务商「%s」" % name, {"name": name, "template": template})
+        raise conflict(
+            "provider_name_taken",
+            "该模板下已存在同名服务商「%s」；请在服务商卡片上配置或更换 API key，或填写其他名称" % name,
+            {"name": name, "template": template, "provider_id": int(dup["id"])},
+        )
     secret_name = "PROVIDER_%s_%s_API_KEY" % (str(template).upper(), secrets.token_hex(4).upper())
     st = _write_secret(conn, settings, secret_name, api_key, "file")
     ts = now_iso()
@@ -354,7 +358,11 @@ def create_provider(conn: sqlite3.Connection, settings: Settings, body: dict[str
             )
             pid = int(cur.lastrowid)
     except sqlite3.IntegrityError:
-        raise conflict("provider_name_taken", "该模板下已存在同名服务商「%s」" % name, {"name": name, "template": template})
+        raise conflict(
+            "provider_name_taken",
+            "该模板下已存在同名服务商「%s」；请在服务商卡片上配置或更换 API key，或填写其他名称" % name,
+            {"name": name, "template": template},
+        )
     prow = _provider_row(conn, pid)
     run = True if body.get("run_test_pull") is None else bool(body.get("run_test_pull"))
     test = None
@@ -367,6 +375,23 @@ def create_provider(conn: sqlite3.Connection, settings: Settings, body: dict[str
     if run:
         out["secret"] = {"configured": True, "masked_tail": st.masked_tail}
     return out
+
+
+def _rewrite_model_urls(conn: sqlite3.Connection, pid: int, template: str, new_base: str, ts: str) -> None:
+    """服务商 base_url 变化时同步重写已入库模型的 backend_config.url（同事务）。"""
+    new_url = adapters.build_url(template, new_base)
+    rows = conn.execute(
+        "SELECT * FROM model_configs WHERE provider_config_id=?", (int(pid),)
+    ).fetchall()
+    for r in rows:
+        cfg = _loads(r["backend_config_json"], {})
+        if not isinstance(cfg, dict):
+            cfg = {}
+        cfg["url"] = new_url
+        conn.execute(
+            "UPDATE model_configs SET backend_config_json=?, updated_at=? WHERE key=?",
+            (json.dumps(cfg, ensure_ascii=False), ts, r["key"]),
+        )
 
 
 # ================================================================ I4
@@ -405,35 +430,43 @@ def patch_provider(conn: sqlite3.Connection, settings: Settings, pid: int, field
             (new_name, new_base, int(new_enabled), ts, int(pid)),
         )
         if base_changed:
-            template = str(d["template"])
-            new_url = adapters.build_url(template, new_base)
-            rows = conn.execute(
-                "SELECT * FROM model_configs WHERE provider_config_id=?", (int(pid),)
-            ).fetchall()
-            for r in rows:
-                cfg = _loads(r["backend_config_json"], {})
-                if not isinstance(cfg, dict):
-                    cfg = {}
-                cfg["url"] = new_url
-                conn.execute(
-                    "UPDATE model_configs SET backend_config_json=?, updated_at=? WHERE key=?",
-                    (json.dumps(cfg, ensure_ascii=False), ts, r["key"]),
-                )
+            _rewrite_model_urls(conn, int(pid), str(d["template"]), new_base, ts)
     row = _provider_row(conn, pid)
     return {"provider": provider_dict(conn, settings, row)}
 
 
 # ================================================================ I5 / I6
 def put_provider_key(
-    conn: sqlite3.Connection, settings: Settings, pid: int, api_key: Any, run_test_pull: Any = None
+    conn: sqlite3.Connection,
+    settings: Settings,
+    pid: int,
+    api_key: Any,
+    run_test_pull: Any = None,
+    *,
+    base_url: Any = None,
 ) -> dict[str, Any]:
     prow = _provider_row(conn, pid)
+    d = dict(prow)
     if not isinstance(api_key, str):
         raise unprocessable("secret_invalid", "API key 不能为空", {"field": "api_key"})
-    st = _write_secret(conn, settings, str(prow["secret_name"]), api_key, str(prow["secret_source"] or "file"))
+    # DEF-01（契约可选扩展）：key 重配时允许同时提交新的 base_url（仅非空时校验；非法 → 422 且不落任何写入）
+    new_base = str(d["base_url"])
+    if base_url is not None and not (isinstance(base_url, str) and not base_url.strip()):
+        if not isinstance(base_url, str) or not base_url.strip().startswith(("http://", "https://")):
+            raise unprocessable("base_url_required", "请填写 http(s) base URL", {"field": "base_url"})
+        new_base = base_url.strip().rstrip("/")
+    base_changed = new_base != str(d["base_url"])
+    st = _write_secret(conn, settings, str(d["secret_name"]), api_key, str(d["secret_source"] or "file"))
     ts = now_iso()
     with tx(conn):
-        conn.execute("UPDATE provider_configs SET updated_at=? WHERE id=?", (ts, int(pid)))
+        if base_changed:
+            conn.execute(
+                "UPDATE provider_configs SET base_url=?, updated_at=? WHERE id=?",
+                (new_base, ts, int(pid)),
+            )
+            _rewrite_model_urls(conn, int(pid), str(d["template"]), new_base, ts)
+        else:
+            conn.execute("UPDATE provider_configs SET updated_at=? WHERE id=?", (ts, int(pid)))
     run = True if run_test_pull is None else bool(run_test_pull)
     test = None
     pull = None

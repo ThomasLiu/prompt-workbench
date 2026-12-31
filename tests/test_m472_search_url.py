@@ -284,3 +284,32 @@ def test_images_q_filter_and_legacy_search_combo(wb, mock_http):
         c.put("/api/wb/images/%d/good" % a, json={"good": True})
         assert [i["id"] for i in c.get("/api/wb/images?q=独特批注词甲&tag=good").json()["items"]] == [a]
         assert c.get("/api/wb/images?q=独特批注词甲&tag=finalized").json()["items"] == []
+
+
+def test_f15_e1_date_filter_uses_generation_created_date(wb, mock_http):
+    """F15：E1 日期筛选与使用历史 ledger_date 同口径（generations.created_at[:10]），不因跨午夜 finished_at 偏移。"""
+    import sqlite3
+
+    with wb.client() as c:
+        ctx = quick_generated_image(c, mock_http)
+        iid = ctx["image"]["id"]
+        gid = ctx["image"]["generation_id"]
+        conn = sqlite3.connect(str(wb.home / "workbench.sqlite3"))
+        try:
+            conn.execute("UPDATE generations SET created_at=? WHERE id=?", ("2021-02-03T23:50:00+08:00", gid))
+            conn.execute("UPDATE generation_items SET finished_at=? WHERE id=?", ("2021-02-04T00:10:00+08:00", iid))
+            conn.commit()
+        finally:
+            conn.close()
+        # 归 2021-02-03（generations.created_at[:10]，与提交时写入的 ledger_date 同口径），不归 finished_at 的次日
+        d3 = c.get("/api/wb/images?from=2021-02-03&to=2021-02-03").json()
+        assert iid in [i["id"] for i in d3["items"]]
+        assert c.get("/api/wb/images?from=2021-02-04&to=2021-02-04").json()["items"] == []
+        # 原提交日（今天）不再命中该图（说明不是按 finished_at/入库日）
+        today_led = c.get("/api/wb/usage/ledger?limit=1").json()["items"][0]["date"]
+        assert today_led != "2021-02-03"
+        assert c.get("/api/wb/images?from=%s&to=%s" % (today_led, today_led)).json()["items"] == []
+        # 搜索同样口径（created_at）：2021-02-03 命中，2021-02-04 不命中
+        s3 = c.get("/api/wb/search?q=橘猫&from=2021-02-03&to=2021-02-03").json()
+        assert iid in [i["id"] for i in s3["items"]]
+        assert c.get("/api/wb/search?q=橘猫&from=2021-02-04&to=2021-02-04").json()["items"] == []

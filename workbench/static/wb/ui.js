@@ -337,6 +337,8 @@ export function btn(label, opts = {}) {
     'aria-label': ariaLabel || (iconName && !label ? title : undefined),
     'aria-pressed': ariaPressed === undefined ? undefined : String(!!ariaPressed),
     'aria-disabled': ariaDisabled ? 'true' : undefined,
+    // F-05：aria-disabled 的按钮移出 Tab 序（键盘不可聚焦；点击由各 handler 的 allowed 判定兜底）
+    tabindex: ariaDisabled ? '-1' : undefined,
     'aria-busy': busy ? 'true' : undefined,
     disabled: disabled || busy ? true : undefined,
     id,

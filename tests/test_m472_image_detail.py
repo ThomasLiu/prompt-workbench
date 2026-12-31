@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from wb_helpers import (
+    bot,
     create_annotation,
     create_provider_model,
     folder_with_version,
@@ -62,8 +63,14 @@ def test_ac28_detail_required_fields(wb, mock_http):
         assert d["batch"]["id"] == d["generation_id"] and d["batch"]["requested_n"] == 1 and d["batch"]["idx"] == 1
         assert d["batch"]["mode"] == "t2i" and d["batch"]["status"] == "succeeded"
         assert d["file"]["rel_path_set"] is True and d["file"]["sha256"] and d["file"]["bytes"] > 0
+        # F02：review_request（请主人看/撤销）仅 bot 可调 → owner=false
         assert d["actions_allowed"] == {
-            "good": True, "annotate": True, "finalize": True, "review_request": True, "regenerate": True,
+            "good": True, "annotate": True, "finalize": True, "review_request": False, "regenerate": True,
+            "disabled_reason": None,
+        }
+        d_bot = c.get("/api/wb/images/%d" % iid, headers=bot("助手甲")).json()["image"]
+        assert d_bot["actions_allowed"] == {
+            "good": True, "annotate": False, "finalize": False, "review_request": True, "regenerate": True,
             "disabled_reason": None,
         }
         # 原图可读
@@ -168,6 +175,11 @@ def test_ac30_price_and_amount_consistent_with_ledger(wb, mock_http):
         assert d["batch"]["unit_price_cents"] == 12 and d["batch"]["amount_cents"] == 24
         assert d["batch"]["price_source"] == "provider_metadata"
         assert d["batch"]["amount_formula"] == "单价 ¥0.12 × 成功 2 张 = ¥0.24"
+        # F07：详情 api_params 与 D9 批次（api_params + 顶层）均下发金额公式；前端读取 batchDetail.api_params.amount_formula
+        assert d["api_params"]["amount_formula"] == "单价 ¥0.12 × 成功 2 张 = ¥0.24"
+        gen_d = c.get("/api/wb/generations/%d" % d["generation_id"]).json()["generation"]
+        assert gen_d["api_params"]["amount_formula"] == "单价 ¥0.12 × 成功 2 张 = ¥0.24"
+        assert gen_d["amount_formula"] == "单价 ¥0.12 × 成功 2 张 = ¥0.24"
         # 与流水一致
         led = c.get("/api/wb/usage/ledger?group=%d" % gid).json()["items"][0]
         assert led["unit_price_cents"] == 12 and led["amount_cents"] == 24 and led["succeeded_n"] == 2

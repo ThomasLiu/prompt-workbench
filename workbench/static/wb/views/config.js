@@ -205,9 +205,10 @@ export async function render(ctx) {
   function keySubmitHandler(template) {
     return async (payload, dlgState) => {
       if (dlgState.providerId) {
-        const res = await api.put(`/api/wb/providers/${dlgState.providerId}/key`, {
-          api_key: payload.api_key, run_test_pull: true,
-        });
+        // DEF-01：复配/更换 key 走同一服务商的 PUT /key（可同时带 base_url；重试也携带当前表单 base_url）
+        const body = { api_key: payload.api_key, run_test_pull: true };
+        if (payload.base_url) body.base_url = payload.base_url;
+        const res = await api.put(`/api/wb/providers/${dlgState.providerId}/key`, body);
         return finishTestResult(dlgState.providerId, res && res.test, res && res.pull);
       }
       const body = { template: templateKeyOf(template), api_key: payload.api_key, run_test_pull: true };
@@ -215,8 +216,11 @@ export async function render(ctx) {
       const res = await api.post('/api/wb/providers', body);
       const provider = res && res.provider;
       if (!provider) throw new Error('保存服务商失败');
+      // 保存成功（服务商与 key 已落库）但测试可能失败：重试走该 provider 的 PUT /key
       dlgState.providerId = provider.id;
-      return finishTestResult(provider.id, res.test, res.pull);
+      const result = await finishTestResult(provider.id, res.test, res.pull);
+      if (result && !result.ok) result.kind = 'saved_test_failed';
+      return result;
     };
   }
 
@@ -251,7 +255,8 @@ export async function render(ctx) {
     const modal = openProviderKeyDialog({
       mode: isChange ? 'change' : 'configure',
       template,
-      provider: isChange ? provider : null,
+      // DEF-01：已存在但未配置 key 的服务商也传入 provider.id（弹窗走 PUT /key 恢复同一服务商，不再 POST 撞名）
+      provider: provider || null,
       onSubmit: keySubmitHandler(template),
       onDone: (result) => {
         dialogOpen = false;
@@ -432,7 +437,7 @@ export async function render(ctx) {
     clear(modelsRoot);
     const section = h('div', { class: 'config-stack' });
     const enabledCount = state.models.filter((m) => m.enabled !== false).length;
-    section.append(h('h2', { class: 'config-section-title' }, `已启用模型（${state.models.length}）`));
+    section.append(h('h2', { class: 'config-section-title' }, `已启用模型（${enabledCount}）`));
     if (!state.models.length) {
       section.append(h('div', { class: 'card' },
         h('div', { class: 'empty-state' },

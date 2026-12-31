@@ -370,7 +370,11 @@ def test_ac99_secret_file_permissions_and_clear_confirm(wb, mock_http):
         # 清除 key（I6）：已入库模型保留但 secret_configured=false、生成面板不列、提交 → 409 model_secret_missing
         d = c.delete("/api/wb/providers/%d/key" % pid)
         assert d.status_code == 200 and d.json()["secret"] == {"configured": False, "masked_tail": None}
-        assert TEST_API_KEY not in (wb.home / "secrets.env").read_text(encoding="utf-8") if (wb.home / "secrets.env").exists() else True
+        sec_path_after = wb.home / "secrets.env"
+        sec_text_after = sec_path_after.read_text(encoding="utf-8") if sec_path_after.exists() else ""
+        assert TEST_API_KEY not in sec_text_after  # 清除后密钥文件不再含该 key 明文
+        if sec_path_after.exists():
+            assert (sec_path_after.stat().st_mode & 0o777) == 0o600
         provs = c.get("/api/wb/providers").json()["providers"]
         assert provs[0]["secret"]["configured"] is False and provs[0]["secret"]["masked_tail"] is None
         assert key not in [x["key"] for x in c.get("/api/wb/models").json()["models"]]
@@ -508,3 +512,89 @@ def test_provider_patch_import_skip_and_url_rewrite(wb, mock_http):
         assert by_id["flux-1-schnell"]["already_imported"] is False
         other_cands = c.get("/api/wb/providers/%d/candidates" % other_pid).json()["candidates"]
         assert other_cands and all(x["already_imported"] is False for x in other_cands)
+
+
+def test_def01_ac99_reconfigure_key_same_provider_base_url_and_no_duplicate(wb, mock_http):
+    """DEF-01 / AC-99：清除 key 后可经同一服务商重配（PUT /key 可带 base_url）；不新建重复行；失败重试带新 base_url 生效。"""
+    setup_provider_server(mock_http, models=[{"id": REMOTE_A, "unit_price_cents": 12}])
+    with wb.client() as c:
+        ctx = folder_with_version(c)
+        r = _provider(c, "openai_compat", base_url=mock_http.url, api_key=TEST_API_KEY)
+        assert r.status_code == 201, r.text
+        pid = r.json()["provider"]["id"]
+        base0 = r.json()["provider"]["base_url"]
+        assert r.json()["provider"]["name"] == "OpenAI 兼容（自定义 base URL）"
+        imp = c.post("/api/wb/providers/%d/models" % pid, json={"selections": [{"remote_id": REMOTE_A}]})
+        assert imp.status_code == 200, imp.text
+        key = imp.json()["created"][0]["key"]
+        assert key in [m["key"] for m in c.get("/api/wb/models").json()["models"]]
+
+        # 1) 清除 key → 未配置；模型不列；提交 409 model_secret_missing
+        d = c.delete("/api/wb/providers/%d/key" % pid)
+        assert d.status_code == 200 and d.json()["secret"] == {"configured": False, "masked_tail": None}
+        provs = c.get("/api/wb/providers").json()["providers"]
+        assert len(provs) == 1 and provs[0]["id"] == pid and provs[0]["secret"]["configured"] is False
+        assert key not in [m["key"] for m in c.get("/api/wb/models").json()["models"]]
+        r_sub = submit_group(c, ctx["fid"], [{"model_key": key, "n": 1}], version_id=ctx["version"]["id"])
+        assert r_sub.status_code == 409 and r_sub.json()["error"]["code"] == "model_secret_missing"
+
+        # 2) 未配置卡 [配置 API key] → PUT 同一服务商 /key（可带 base_url，与前端 DEF-01 修复一致）→ 模型恢复可用
+        put = c.put("/api/wb/providers/%d/key" % pid, json={"api_key": TEST_API_KEY, "base_url": base0, "run_test_pull": True})
+        assert put.status_code == 200, put.text
+        assert put.json()["secret"]["configured"] is True and put.json()["test"]["status"] == "ok"
+        assert put.json()["pull"]["ok"] is True
+        provs2 = c.get("/api/wb/providers").json()["providers"]
+        assert len(provs2) == 1 and provs2[0]["id"] == pid and provs2[0]["base_url"] == base0
+        assert key in [m["key"] for m in c.get("/api/wb/models").json()["models"]]
+        r_ok = submit_group(c, ctx["fid"], [{"model_key": key, "n": 1}], version_id=ctx["version"]["id"])
+        assert r_ok.status_code == 202, r_ok.text
+        wait_group(c, r_ok.json()["group"]["id"])
+        assert images_of_group(c, r_ok.json()["group"]["id"])[0]["status"] == "succeeded"
+
+        # 3) 再次清除/重配可重复，始终只有 1 条 provider（无重复行/无僵尸记录）
+        assert c.delete("/api/wb/providers/%d/key" % pid).status_code == 200
+        put2 = c.put("/api/wb/providers/%d/key" % pid, json={"api_key": TEST_API_KEY, "base_url": base0, "run_test_pull": True})
+        assert put2.status_code == 200 and put2.json()["test"]["status"] == "ok"
+        assert len(c.get("/api/wb/providers").json()["providers"]) == 1
+        assert key in [m["key"] for m in c.get("/api/wb/models").json()["models"]]
+
+        # 4) 失败重试带新 base_url 生效：先提交错误 base_url（测试失败，key 已存），再带正确 base_url 重试 → 成功并回写模型 URL
+        bad_base = mock_http.url + "/badpath"
+        put_bad = c.put("/api/wb/providers/%d/key" % pid, json={"api_key": TEST_API_KEY, "base_url": bad_base, "run_test_pull": True})
+        assert put_bad.status_code == 200, put_bad.text
+        assert put_bad.json()["secret"]["configured"] is True
+        assert put_bad.json()["test"]["ok"] is False and put_bad.json()["test"]["status"] == "failed"
+        assert put_bad.json()["pull"]["ok"] is False
+        assert c.get("/api/wb/providers").json()["providers"][0]["base_url"] == bad_base
+        # 带当前表单的新 base_url 重试（同一服务商）→ 成功
+        put_retry = c.put("/api/wb/providers/%d/key" % pid, json={"api_key": TEST_API_KEY, "base_url": base0, "run_test_pull": True})
+        assert put_retry.status_code == 200 and put_retry.json()["test"]["status"] == "ok"
+        assert c.get("/api/wb/providers").json()["providers"][0]["base_url"] == base0
+        conn = sqlite3.connect(str(wb.home / "workbench.sqlite3"))
+        conn.row_factory = sqlite3.Row
+        try:
+            mrow = conn.execute("SELECT backend_config_json FROM model_configs WHERE key=?", (key,)).fetchone()
+            assert json.loads(mrow["backend_config_json"])["url"] == base0 + "/images/generations"
+            assert conn.execute("SELECT COUNT(*) FROM provider_configs").fetchone()[0] == 1
+        finally:
+            conn.close()
+        r_ok2 = submit_group(c, ctx["fid"], [{"model_key": key, "n": 1}])
+        assert r_ok2.status_code == 202, r_ok2.text
+        wait_group(c, r_ok2.json()["group"]["id"])
+        assert images_of_group(c, r_ok2.json()["group"]["id"])[0]["status"] == "succeeded"
+
+        # 5) PUT key 非法 base_url → 422 base_url_required 且不落任何变更（key 仍配置、base_url 不变）
+        put_invalid = c.put("/api/wb/providers/%d/key" % pid, json={"api_key": "sk-new-but-invalid-base-1234", "base_url": "ftp://bad"})
+        assert put_invalid.status_code == 422 and put_invalid.json()["error"]["code"] == "base_url_required"
+        prov_now = c.get("/api/wb/providers").json()["providers"][0]
+        assert prov_now["base_url"] == base0 and prov_now["secret"]["configured"] is True
+        assert TEST_API_KEY in (wb.home / "secrets.env").read_text(encoding="utf-8")  # 旧 key 未被覆盖
+        assert "sk-new-but-invalid-base-1234" not in (wb.home / "secrets.env").read_text(encoding="utf-8")
+        # 6) POST 新建（名称缺省）撞既有同名 → 409 可读文案，且不新增 provider 行
+        dup = _provider(c, "openai_compat", base_url=mock_http.url, api_key=TEST_API_KEY)
+        assert dup.status_code == 409 and dup.json()["error"]["code"] == "provider_name_taken"
+        msg = dup.json()["error"]["message"]
+        assert "已存在同名服务商" in msg and "配置或更换 API key" in msg
+        assert len(c.get("/api/wb/providers").json()["providers"]) == 1
+        # 7) 不存在的服务商
+        assert c.put("/api/wb/providers/9999/key", json={"api_key": TEST_API_KEY}).status_code == 404

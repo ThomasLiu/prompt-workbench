@@ -81,7 +81,7 @@ def create_app(
 
         conn = connect(settings)
         try:
-            recover_running_generations(conn)
+            recover_running_generations(conn, settings=settings)
             recover_running_runs(conn)
         finally:
             conn.close()

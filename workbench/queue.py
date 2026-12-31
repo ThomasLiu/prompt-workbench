@@ -511,7 +511,7 @@ class GenerationQueue:
                             "error_message=NULL, started_at=NULL, finished_at=NULL WHERE id=?",
                             (not_before, iid),
                         )
-                        compute_generation_status(conn, gid)
+                        compute_generation_status(conn, gid, settings=settings, source="queue_requeue")
                         audit_event(
                             conn,
                             "generation_item",
@@ -555,7 +555,7 @@ class GenerationQueue:
                         )
                     else:
                         raise
-                compute_generation_status(conn, gid)
+                compute_generation_status(conn, gid, settings=settings, source="queue")
                 audit_event(
                     conn,
                     "generation_item",

@@ -631,8 +631,8 @@ def _prepare_all(
     body: dict[str, Any],
     *,
     require_prompt: bool,
-    materialize_ref: bool = True,
 ) -> dict[str, Any]:
+    """纯校验与参数合并（无写库副作用；uploads 物化与 api_params 构造放到提交事务内）。"""
     raw_items = body.get("items")
     items = _validate_items_structure(raw_items)
     models = _load_item_models(conn, settings, items)
@@ -640,12 +640,9 @@ def _prepare_all(
     if require_prompt or body.get("prompt_source") is not None:
         prompt = _resolve_prompt(conn, fid, body)
     origin = _validate_origin_basic(conn, fid, body)
-    ref_image = None
     use_ref = bool(origin.get("use_ref_image"))
     if use_ref:
         _check_ref_support(models)
-        if materialize_ref:
-            ref_image = _materialize_ref_upload(conn, settings, origin["source_item"])
     for it in models:
         model = it["model"]
         merged, n_final, not_applicable = _build_model_params(
@@ -666,24 +663,14 @@ def _prepare_all(
         it["est_amount_cents"] = (
             int(unit) * int(n_final) if unit is not None else None
         )
-        it["api_params"] = _build_api_params(
-            model,
-            merged,
-            n=int(n_final),
-            mode=it["mode"],
-            prompt_negative=(prompt["negative"] if prompt is not None else ""),
-            not_applicable=not_applicable,
-            origin=origin,
-            ref_image=ref_image,
-        )
-    return {"items": models, "prompt": prompt, "origin": origin, "ref_image": ref_image}
+    return {"items": models, "prompt": prompt, "origin": origin}
 
 
 # ================================================================ D4 预估
 def estimate_group(conn: sqlite3.Connection, settings: Settings, fid: int, body: dict[str, Any]) -> dict[str, Any]:
     projects_svc.get_folder_row(conn, fid)
     # 只读估价：不物化 uploads、不写库（无副作用）
-    prepared = _prepare_all(conn, settings, fid, body, require_prompt=False, materialize_ref=False)
+    prepared = _prepare_all(conn, settings, fid, body, require_prompt=False)
     items_out: list[dict[str, Any]] = []
     est_total = 0
     any_priced = False
@@ -746,19 +733,13 @@ def submit_group(
         raise unprocessable("validation_error", "client_token 最长 200 字符", {})
     existing = conn.execute("SELECT * FROM generation_groups WHERE client_token=?", (token,)).fetchone()
     if existing is not None:
-        if int(existing["folder_id"]) != int(fid):
-            raise conflict(
-                "duplicate_token",
-                "client_token 已用于其他文件夹的生成组",
-                {"group_id": int(existing["id"]), "folder_id": int(existing["folder_id"])},
-            )
+        # D5 第 1 步：client_token 幂等——已存在即返回既有组（200 duplicate:true，不建新组/批次/流水）
         return 200, _submit_response(conn, settings, int(existing["id"]), duplicate=True)
     # 2)–8) 校验
     prepared = _prepare_all(conn, settings, fid, body, require_prompt=True)
     prompt = prepared["prompt"]
     origin = prepared["origin"]
     items = prepared["items"]
-    ref_image = prepared["ref_image"]
     ts = now_iso()
     initiator_type = "owner" if actor.kind == "owner" else "bot"
     initiator_name = actor.name
@@ -774,6 +755,21 @@ def submit_group(
     }
     try:
         with tx(conn):
+            # F04：参数校验全部通过后，才在同一事务内物化参考图 uploads 行并构造 api_params
+            ref_image = None
+            if origin["use_ref_image"]:
+                ref_image = _materialize_ref_upload(conn, settings, origin["source_item"])
+            for it in items:
+                it["api_params"] = _build_api_params(
+                    it["model"],
+                    it["merged"],
+                    n=int(it["n_final"]),
+                    mode=it["mode"],
+                    prompt_negative=prompt["negative"] or "",
+                    not_applicable=it["not_applicable"],
+                    origin=origin,
+                    ref_image=ref_image,
+                )
             max_seq = conn.execute(
                 "SELECT COALESCE(MAX(seq_in_folder), 0) AS m FROM generation_groups WHERE folder_id=?",
                 (int(fid),),
@@ -1114,6 +1110,7 @@ def _batch_detail(
             "name": gen.get("initiator_name") or "主人",
         },
         "api_params": ap,
+        "amount_formula": ap["amount_formula"],
         "unit_price_cents": price["unit_price_cents"],
         "price_source": price["price_source"],
         "est_amount_cents": (int(gen["est_amount_cents"]) if gen.get("est_amount_cents") is not None else None),

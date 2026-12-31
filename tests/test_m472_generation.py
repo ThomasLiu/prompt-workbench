@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+from pathlib import Path
 
 import pytest
 
@@ -144,7 +146,8 @@ def test_ac19_group_submit_two_models_two_each(wb, mock_http):
         assert det["prompt_source"] == "finalized" and det["prompt_owner_finalized"] is True
         assert det["unit_price_cents"] == 12 and det["amount_cents"] == 24 and det["uncertain_mark"] is False
         assert det["api_params"]["recorded"]["n"] == 2
-        assert det["api_params"]["recorded"]["size"] == det["api_params"]["recorded"].get("size", det["api_params"]["recorded"].get("size"))
+        assert det["api_params"]["recorded"]["size"] == "1024x1024"  # 由模型 default_params 实际发送并记录
+        assert "seed" not in det["api_params"]["recorded"]  # 未声明/未发送的键不得补记
         assert len(det["items"]) == 2
         # D10 批次列表与筛选
         lst = c.get("/api/wb/generations?folder_id=%d&model_key=%s" % (fid, key_a)).json()
@@ -402,6 +405,10 @@ def test_ac27_partial_failure_and_zero_cost(wb, mock_http):
         assert batch_b["generation"]["status"] == "failed"
         assert batch_b["items"][0]["status"] == "failed"
         assert batch_b["generation"]["amount_cents"] == 0
+        # F-01：失败原因可读中文，不含 Python dict repr / http_json 黑话
+        emsg = batch_b["generation"]["error_message"] or ""
+        assert "服务商返回错误：model rejected: gpt-image-1" in emsg
+        assert "{" not in emsg and "}" not in emsg and "http_json" not in emsg
 
 
 def test_ac28_to_ac31_detail_and_batch_views(wb, mock_http):
@@ -437,3 +444,84 @@ def test_ac28_to_ac31_detail_and_batch_views(wb, mock_http):
         # 超 50 个 → 422
         many = ",".join(str(i) for i in range(1, 52))
         assert c.get("/api/wb/images/batch?ids=" + many).status_code == 422
+
+
+def test_f03_cross_folder_duplicate_token_returns_existing_group(wb, mock_http):
+    """F03：D5 第 1 步 client_token 幂等——跨文件夹重复 token 也返回 200 duplicate:true 既有组，不建新组/流水。"""
+    setup_provider_server(mock_http, models=[{"id": REMOTE_A, "unit_price_cents": 12}])
+    with wb.client() as c:
+        ctx_a = folder_with_version(c, project_name="A项目", folder_name="A文件夹")
+        ctx_b = folder_with_version(c, project_name="B项目", folder_name="B文件夹")
+        _p, key, _m = create_provider_model(c, mock_http.url, template="openai_compat", name="dup模型", remote_id=REMOTE_A)
+        r1 = submit_group(c, ctx_a["fid"], [{"model_key": key, "n": 1}], token="cross-token-1")
+        assert r1.status_code == 202, r1.text
+        gid = r1.json()["group"]["id"]
+        wait_group(c, gid)
+        led_before = c.get("/api/wb/usage/ledger").json()["total"]
+        # 同一 client_token 在另一文件夹重复提交 → 200 duplicate，返回既有组（归属 A 文件夹）
+        r2 = submit_group(c, ctx_b["fid"], [{"model_key": key, "n": 2}], token="cross-token-1")
+        assert r2.status_code == 200, r2.text
+        body2 = r2.json()
+        assert body2["duplicate"] is True
+        assert body2["group"]["id"] == gid and body2["group"]["folder_id"] == ctx_a["fid"]
+        assert len(body2["generations"]) == 1 and body2["generations"][0]["requested_n"] == 1
+        # B 文件夹无新组/新批次/新流水
+        assert c.get("/api/wb/folders/%d/generation-groups" % ctx_b["fid"]).json()["total"] == 0
+        assert c.get("/api/wb/usage/ledger").json()["total"] == led_before
+        assert c.get("/api/wb/generations").json()["total"] == 1
+        # 同文件夹重复 token 仍为 200 duplicate
+        r3 = submit_group(c, ctx_a["fid"], [{"model_key": key, "n": 1}], token="cross-token-1")
+        assert r3.status_code == 200 and r3.json()["duplicate"] is True and r3.json()["group"]["id"] == gid
+        # 非冻结错误码 duplicate_token 已不再使用（F03）
+        src = Path("workbench/services/wb_generations.py").read_text(encoding="utf-8")
+        assert "duplicate_token" not in src
+
+
+def test_f04_use_ref_image_validation_failure_no_upload_residue(wb, mock_http):
+    """F04：use_ref_image 先完成参数校验再物化 uploads（并入提交事务）；校验失败 → 422 且 uploads 无残留行。"""
+    setup_provider_server(mock_http, models=[{"id": REMOTE_A}, {"id": REMOTE_B}])
+    with wb.client() as c:
+        ctx = folder_with_version(c)
+        fid = ctx["fid"]
+        _p1, key_src, _m1 = create_provider_model(
+            c, mock_http.url, template="openai_compat", name="F04源", remote_id=REMOTE_A,
+            capabilities={"modes": ["t2i"], "max_n": 4, "sizes": ["1024x1024"]},
+        )
+        r_gen = submit_group(c, fid, [{"model_key": key_src, "n": 1}], version_id=ctx["version"]["id"])
+        assert r_gen.status_code == 202, r_gen.text
+        wait_group(c, r_gen.json()["group"]["id"])
+        sid = images_of_group(c, r_gen.json()["group"]["id"])[0]["id"]
+        _p2, key_ref, _m2 = create_provider_model(
+            c, mock_http.url, template="openai_compat", name="F04改图", remote_id=REMOTE_B,
+            capabilities={"modes": ["t2i", "edit"], "max_n": 4, "supports_refs": True, "max_refs": 1, "sizes": ["1024x1024"]},
+        )
+
+        def upload_count() -> int:
+            conn = sqlite3.connect(str(wb.home / "workbench.sqlite3"))
+            try:
+                return int(conn.execute("SELECT COUNT(*) FROM uploads").fetchone()[0])
+            finally:
+                conn.close()
+
+        before = upload_count()
+        # 带 use_ref_image 但参数非法（未知参数）→ 422，不得残留 edit_ref uploads 行，也不建组/流水
+        r_bad = submit_group(
+            c, fid, [{"model_key": key_ref, "n": 1, "params": {"nope": 1}}],
+            version_id=ctx["version"]["id"], origin_type="based_on_image", source_image_id=sid, use_ref_image=True,
+        )
+        assert r_bad.status_code == 422, r_bad.text
+        assert upload_count() == before
+        assert c.get("/api/wb/folders/%d/generation-groups" % fid).json()["total"] == 1
+        assert c.get("/api/wb/usage/ledger").json()["total"] == 1
+        # 参数合法 → 同事务物化 uploads 并成功提交
+        r_ok = submit_group(
+            c, fid, [{"model_key": key_ref, "n": 1}],
+            version_id=ctx["version"]["id"], origin_type="based_on_image", source_image_id=sid, use_ref_image=True,
+        )
+        assert r_ok.status_code == 202, r_ok.text
+        gid = r_ok.json()["group"]["id"]
+        wait_group(c, gid)
+        assert upload_count() == before + 1
+        b = group_detail(c, gid)["batches"][0]["generation"]
+        assert b["use_ref_image"] is True and b["mode"] == "edit"
+        assert b["api_params"]["ref_image"]["image_id"] == sid
